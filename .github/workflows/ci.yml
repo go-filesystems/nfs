@@ -47,6 +47,14 @@ jobs:
           cache: true
           cache-dependency-path: nfs/go.mod
 
+      # ⛔ Every other step here runs with -mod=mod, which rewrites go.mod in
+      # the runner and so builds even when the committed file is stale.
+      # govulncheck loads with the committed go.mod and fails on it, so this
+      # step is the one that sees what a consumer of the repository sees.
+      - name: go.mod is tidy
+        working-directory: nfs
+        run: go mod tidy -diff
+
       - name: Vet
         working-directory: nfs
         run: go vet -mod=mod ./...
@@ -261,6 +269,13 @@ jobs:
           check-latest: true
           cache: true
           cache-dependency-path: nfs/fat32demo/go.mod
+
+      # ⛔ The nested module drifted when Renovate raised the root's
+      # requirements (#51: inflight v0.5.0 -> v0.7.0 reached only ../go.mod):
+      # -mod=mod hid it here, and govulncheck could not load fat32demo at all.
+      - name: go.mod is tidy
+        working-directory: nfs/fat32demo
+        run: go mod tidy -diff
 
       - name: Vet
         working-directory: nfs/fat32demo
