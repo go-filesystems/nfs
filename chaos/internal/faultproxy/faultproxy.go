@@ -14,6 +14,7 @@
 package faultproxy
 
 import (
+	"cmp"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -81,9 +82,15 @@ type Proxy struct {
 	closed bool
 }
 
+// listen is net.Listen; a test replaces it to make Start's listen fail.
+var listen = net.Listen
+
+// dialTarget is net.Dial; a test replaces it to make the dial fail.
+var dialTarget = net.Dial
+
 // Start listens on a loopback port and forwards to target.
 func Start(target string, cfg Config) (*Proxy, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
 	}
@@ -186,27 +193,30 @@ func (p *Proxy) track(c net.Conn, add bool) bool {
 }
 
 func (p *Proxy) accept() {
-	for {
-		c, err := p.ln.Accept()
-		if err != nil {
-			return
-		}
-		s, err := net.Dial("tcp", p.target)
-		if err != nil {
-			c.Close()
-			continue
-		}
-		if !p.track(c, true) || !p.track(s, true) {
-			c.Close()
-			s.Close()
-			return
-		}
-		n := int(p.conn.Add(1))
-		cs := &sink{c: c}
-		ss := &sink{c: s}
-		go p.pump(n, "c2s", c, ss, c, s)
-		go p.pump(n, "s2c", s, cs, c, s)
+	for c, err := p.ln.Accept(); err == nil; c, err = p.ln.Accept() {
+		p.handle(c)
 	}
+}
+
+// handle connects an accepted client connection to the target and starts the
+// two pumps. A closed proxy, or an unreachable target, closes the client.
+func (p *Proxy) handle(c net.Conn) {
+	s, err := dialTarget("tcp", p.target)
+	if err != nil {
+		c.Close()
+		return
+	}
+	if !p.track(c, true) || !p.track(s, true) {
+		p.track(c, false)
+		c.Close()
+		s.Close()
+		return
+	}
+	n := int(p.conn.Add(1))
+	cs := &sink{c: c}
+	ss := &sink{c: s}
+	go p.pump(n, "c2s", c, ss, c, s)
+	go p.pump(n, "s2c", s, cs, c, s)
 }
 
 // sink serialises whole-record writes to one socket.
@@ -228,10 +238,11 @@ func (s *sink) write(b []byte) error {
 func (s *sink) writeFragments(payload []byte, rng *rand.Rand) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	w := &stickyWriter{c: s.c}
 	rest := payload
-	for {
+	for last := false; !last; {
 		n := len(rest)
-		last := true
+		last = true
 		if n > 1 && rng.IntN(8) != 0 {
 			n = 1 + rng.IntN(min(n-1, 64))
 			last = false
@@ -244,55 +255,65 @@ func (s *sink) writeFragments(payload []byte, rng *rand.Rand) error {
 		binary.BigEndian.PutUint32(hdr[:], v)
 		if rng.IntN(3) == 0 {
 			cut := 1 + rng.IntN(3)
-			if _, err := s.c.Write(hdr[:cut]); err != nil {
-				return err
-			}
+			w.write(hdr[:cut])
 			time.Sleep(time.Duration(rng.IntN(300)) * time.Microsecond)
-			hdr2 := hdr[cut:]
-			if _, err := s.c.Write(hdr2); err != nil {
-				return err
-			}
-		} else if _, err := s.c.Write(hdr[:]); err != nil {
-			return err
+			w.write(hdr[cut:])
+		} else {
+			w.write(hdr[:])
 		}
-		if _, err := s.c.Write(rest[:n]); err != nil {
-			return err
-		}
+		w.write(rest[:n])
 		rest = rest[n:]
-		if last {
-			return nil
-		}
-		if rng.IntN(16) == 0 { // a zero-length fragment in the middle
-			var z [4]byte
-			if _, err := s.c.Write(z[:]); err != nil {
-				return err
-			}
+		if !last && rng.IntN(16) == 0 { // a zero-length fragment in the middle
+			w.write(make([]byte, 4))
 		}
 	}
+	return w.err
+}
+
+// stickyWriter remembers the first write error and skips later writes.
+type stickyWriter struct {
+	c   net.Conn
+	err error
+}
+
+func (w *stickyWriter) write(b []byte) {
+	if w.err == nil {
+		_, w.err = w.c.Write(b)
+	}
+}
+
+// readFragment appends one fragment to out and reports whether it was the last.
+func readFragment(r io.Reader, out []byte) ([]byte, bool, error) {
+	var hdr [4]byte
+	_, herr := io.ReadFull(r, hdr[:])
+	v := binary.BigEndian.Uint32(hdr[:])
+	if herr != nil {
+		v = 0 // a short header says nothing; the error is returned below
+	}
+	n := int(v &^ 0x8000_0000)
+	if len(out)+n > maxRecord {
+		return nil, false, fmt.Errorf("faultproxy: record over %d bytes", maxRecord)
+	}
+	off := len(out)
+	out = append(out, make([]byte, n)...)
+	_, berr := io.ReadFull(r, out[off:])
+	return out, v&0x8000_0000 != 0, cmp.Or(herr, berr)
 }
 
 // readRecord reads one record and returns its reassembled payload.
 func readRecord(r io.Reader) ([]byte, error) {
-	var out []byte
-	for {
-		var hdr [4]byte
-		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return nil, err
-		}
-		v := binary.BigEndian.Uint32(hdr[:])
-		n := int(v &^ 0x8000_0000)
-		if len(out)+n > maxRecord {
-			return nil, fmt.Errorf("faultproxy: record over %d bytes", maxRecord)
-		}
-		off := len(out)
-		out = append(out, make([]byte, n)...)
-		if _, err := io.ReadFull(r, out[off:]); err != nil {
-			return nil, err
-		}
-		if v&0x8000_0000 != 0 {
-			return out, nil
-		}
+	var (
+		out   []byte
+		final bool
+		err   error
+	)
+	for !final && err == nil {
+		out, final, err = readFragment(r, out)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func frame(payload []byte) []byte {

@@ -8,6 +8,7 @@
 package nfsclient
 
 import (
+	"cmp"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -69,6 +70,44 @@ var xidCounter atomic.Uint32
 // NextXID returns a process-unique xid.
 func NextXID() uint32 { return xidCounter.Add(1) + 0x1000 }
 
+// reader decodes XDR with a sticky error: after the first failure every read
+// returns zero and the first error is kept. A reply is decoded straight
+// through and the error is looked at once, at the end.
+type reader struct {
+	d   *xdr.Decoder
+	err error
+}
+
+// newReader starts with err already set (a transport error, say), so that it
+// is the error reported whatever the empty body would say.
+func newReader(b []byte, err error) *reader { return &reader{d: xdr.NewDecoder(b), err: err} }
+
+func (r *reader) fail(err error) { r.err = cmp.Or(r.err, err) }
+
+func (r *reader) u32() uint32 {
+	v, err := r.d.Uint32()
+	r.fail(err)
+	return v
+}
+
+func (r *reader) flag() bool {
+	v, err := r.d.Bool()
+	r.fail(err)
+	return v
+}
+
+func (r *reader) opaque() []byte {
+	v, err := r.d.Opaque()
+	r.fail(err)
+	return append([]byte(nil), v...)
+}
+
+func (r *reader) fixed(n int) []byte {
+	v, err := r.d.Fixed(n)
+	r.fail(err)
+	return v
+}
+
 // Conn is one TCP connection.
 type Conn struct {
 	c       net.Conn
@@ -78,10 +117,7 @@ type Conn struct {
 // Dial connects to addr.
 func Dial(addr string) (*Conn, error) {
 	c, err := net.DialTimeout("tcp", addr, 5*time.Second)
-	if err != nil {
-		return nil, err
-	}
-	return &Conn{c: c, Timeout: 3 * time.Second}, nil
+	return &Conn{c: c, Timeout: 3 * time.Second}, err
 }
 
 // Close closes the connection.
@@ -118,23 +154,20 @@ func Frame(msg []byte) []byte {
 // FrameSplit encodes msg as fragments of at most chunk bytes each (RFC 5531
 // §11), the last one carrying the last-fragment bit.
 func FrameSplit(msg []byte, chunk int) []byte {
-	if chunk < 1 {
-		chunk = 1
-	}
+	chunk = max(chunk, 1)
 	var out []byte
-	for {
+	for last := false; !last; {
 		n := min(chunk, len(msg))
+		last = n == len(msg)
 		v := uint32(n)
-		if n == len(msg) {
+		if last {
 			v |= 0x8000_0000
 		}
 		out = binary.BigEndian.AppendUint32(out, v)
 		out = append(out, msg[:n]...)
 		msg = msg[n:]
-		if v&0x8000_0000 != 0 {
-			return out
-		}
 	}
+	return out
 }
 
 // SendRaw writes already-framed bytes.
@@ -152,72 +185,74 @@ func (c *Conn) SendCall(xid, prog, vers, proc uint32, args []byte) error {
 // ReadRecord reads one reassembled record.
 func (c *Conn) ReadRecord() ([]byte, error) {
 	_ = c.c.SetReadDeadline(time.Now().Add(c.Timeout))
-	var out []byte
-	for {
-		var h [4]byte
-		if _, err := io.ReadFull(c.c, h[:]); err != nil {
-			return nil, err
-		}
-		v := binary.BigEndian.Uint32(h[:])
-		n := int(v &^ 0x8000_0000)
-		if len(out)+n > MaxRecord {
-			return nil, errors.New("nfsclient: reply too large")
-		}
-		off := len(out)
-		out = append(out, make([]byte, n)...)
-		if _, err := io.ReadFull(c.c, out[off:]); err != nil {
-			return nil, err
-		}
-		if v&0x8000_0000 != 0 {
-			return out, nil
-		}
+	var (
+		out   []byte
+		final bool
+		err   error
+	)
+	for !final && err == nil {
+		out, final, err = readFragment(c.c, out)
 	}
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// readFragment appends one fragment to out and reports whether it was the last.
+func readFragment(r io.Reader, out []byte) ([]byte, bool, error) {
+	var h [4]byte
+	_, herr := io.ReadFull(r, h[:])
+	v := binary.BigEndian.Uint32(h[:])
+	if herr != nil {
+		v = 0 // no fragment: read nothing more, report the error
+	}
+	n := int(v &^ 0x8000_0000)
+	if len(out)+n > MaxRecord {
+		return nil, false, errors.New("nfsclient: reply too large")
+	}
+	off := len(out)
+	out = append(out, make([]byte, n)...)
+	_, berr := io.ReadFull(r, out[off:])
+	return out, v&0x8000_0000 != 0, cmp.Or(herr, berr)
+}
+
+// parseReply decodes one record (or the error that replaced it). done is false
+// only for a well-formed reply to another xid, a late duplicate to be skipped.
+func parseReply(rec []byte, rerr error, xid uint32) (res []byte, done bool, err error) {
+	r := newReader(rec, rerr)
+	if x := r.u32(); r.err == nil && x != xid {
+		return nil, false, nil
+	}
+	mt, rs := r.u32(), r.u32()
+	if r.err == nil && (mt != 1 || rs != 0) {
+		return nil, true, fmt.Errorf("nfsclient: rpc denied (type %d, reply_stat %d)", mt, rs)
+	}
+	r.u32() // verf flavor
+	r.opaque()
+	as := r.u32()
+	if r.err != nil {
+		return nil, true, r.err
+	}
+	if as != 0 {
+		return nil, true, fmt.Errorf("nfsclient: accept_stat %d", as)
+	}
+	return rec[len(rec)-r.d.Remaining():], true, nil
 }
 
 // AwaitReply reads records until one carries xid and returns its result bytes
 // (after the accepted-reply header). A non-SUCCESS accept status is an error.
 func (c *Conn) AwaitReply(xid uint32) ([]byte, error) {
-	for {
-		rec, err := c.ReadRecord()
-		if err != nil {
-			return nil, err
-		}
-		d := xdr.NewDecoder(rec)
-		x, err := d.Uint32()
-		if err != nil {
-			return nil, err
-		}
-		if x != xid {
-			continue // a late duplicate of an earlier call
-		}
-		mt, _ := d.Uint32()
-		rs, _ := d.Uint32()
-		if mt != 1 || rs != 0 {
-			return nil, fmt.Errorf("nfsclient: rpc denied (type %d, reply_stat %d)", mt, rs)
-		}
-		_, _ = d.Uint32() // verf flavor
-		if _, err := d.Opaque(); err != nil {
-			return nil, err
-		}
-		as, err := d.Uint32()
-		if err != nil {
-			return nil, err
-		}
-		if as != 0 {
-			return nil, fmt.Errorf("nfsclient: accept_stat %d", as)
-		}
-		return rec[len(rec)-d.Remaining():], nil
+	var (
+		res  []byte
+		done bool
+		err  error
+	)
+	for !done {
+		rec, rerr := c.ReadRecord()
+		res, done, err = parseReply(rec, rerr, xid)
 	}
-}
-
-// Call sends one CALL with a fresh xid and waits for its reply.
-func (c *Conn) Call(prog, vers, proc uint32, args []byte) (uint32, []byte, error) {
-	xid := NextXID()
-	if err := c.SendCall(xid, prog, vers, proc, args); err != nil {
-		return xid, nil, err
-	}
-	res, err := c.AwaitReply(xid)
-	return xid, res, err
+	return res, err
 }
 
 // Client is a retrying NFSv3 client: when a call times out or its connection
@@ -287,6 +322,13 @@ func (cl *Client) DoXID(xid, prog, vers, proc uint32, args []byte) ([]byte, int,
 	return nil, cl.Retries + 1, fmt.Errorf("nfsclient: no reply after %d sends: %w", cl.Retries+1, last)
 }
 
+// call is Do for the NFS program, returning a reader over the result whose
+// error is already the transport error when the call failed.
+func (cl *Client) call(prog, proc uint32, args []byte) *reader {
+	_, _, res, err := cl.Do(prog, 3, proc, args)
+	return newReader(res, err)
+}
+
 // FH is an NFS file handle.
 type FH []byte
 
@@ -296,39 +338,27 @@ func putFH(e *xdr.Encoder, fh FH) { e.Opaque(fh) }
 func (cl *Client) Mount(path string) (FH, error) {
 	e := xdr.NewEncoder(nil)
 	e.String(path)
-	_, _, res, err := cl.Do(ProgMount, 3, MountMnt, e.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	d := xdr.NewDecoder(res)
-	st, _ := d.Uint32()
-	if st != 0 {
+	r := cl.call(ProgMount, MountMnt, e.Bytes())
+	if st := r.u32(); st != 0 {
 		return nil, fmt.Errorf("mount: status %d", st)
 	}
-	fh, err := d.Opaque()
-	return FH(append([]byte(nil), fh...)), err
+	fh := r.opaque()
+	return fh, r.err
 }
 
-func skipPostOpAttr(d *xdr.Decoder) error {
-	has, err := d.Bool()
-	if err != nil || !has {
-		return err
+// skipPostOpAttr skips an optional fattr3.
+func skipPostOpAttr(r *reader) {
+	if r.flag() {
+		r.fixed(84)
 	}
-	_, err = d.Fixed(84)
-	return err
 }
 
-func skipWcc(d *xdr.Decoder) error {
-	has, err := d.Bool()
-	if err != nil {
-		return err
+// skipWcc skips a wcc_data.
+func skipWcc(r *reader) {
+	if r.flag() {
+		r.fixed(24)
 	}
-	if has {
-		if _, err := d.Fixed(24); err != nil {
-			return err
-		}
-	}
-	return skipPostOpAttr(d)
+	skipPostOpAttr(r)
 }
 
 // Attr is the part of fattr3 the harness checks.
@@ -339,18 +369,16 @@ type Attr struct {
 	Mtime [2]uint32
 }
 
-func readFattr(d *xdr.Decoder) (Attr, error) {
-	b, err := d.Fixed(84)
-	if err != nil {
-		return Attr{}, err
-	}
+func readFattr(r *reader) Attr {
+	b := make([]byte, 84) // stays zero when the reply is short
+	copy(b, r.fixed(84))
 	return Attr{
 		Type: binary.BigEndian.Uint32(b[0:]),
 		Mode: binary.BigEndian.Uint32(b[4:]),
 		Size: binary.BigEndian.Uint64(b[20:]),
 		Mtime: [2]uint32{binary.BigEndian.Uint32(b[64:]),
 			binary.BigEndian.Uint32(b[68:])},
-	}, nil
+	}
 }
 
 // Sattr selects the attributes to set.
@@ -360,19 +388,15 @@ type Sattr struct {
 }
 
 func putSattr(e *xdr.Encoder, s Sattr) {
+	e.Bool(s.Mode != nil)
 	if s.Mode != nil {
-		e.Bool(true)
 		e.Uint32(*s.Mode)
-	} else {
-		e.Bool(false)
 	}
 	e.Bool(false) // uid
 	e.Bool(false) // gid
+	e.Bool(s.Size != nil)
 	if s.Size != nil {
-		e.Bool(true)
 		e.Uint64(*s.Size)
-	} else {
-		e.Bool(false)
 	}
 	e.Uint32(0) // atime: don't change
 	e.Uint32(0) // mtime: don't change
@@ -383,19 +407,14 @@ type Status uint32
 
 func (s Status) Error() string { return fmt.Sprintf("nfs status %d", uint32(s)) }
 
-func statusOnly(res []byte, err error) error {
-	if err != nil {
-		return err
-	}
-	d := xdr.NewDecoder(res)
-	st, err := d.Uint32()
-	if err != nil {
-		return err
-	}
-	if st != 0 {
+// statusOnly turns the reply of an operation whose result is a status into an
+// error: nil for OK, a Status for an NFS error, the transport or decode error
+// otherwise.
+func statusOnly(r *reader) error {
+	if st := r.u32(); st != 0 {
 		return Status(st)
 	}
-	return nil
+	return r.err
 }
 
 // Lookup resolves name in dir.
@@ -403,33 +422,24 @@ func (cl *Client) Lookup(dir FH, name string) (FH, error) {
 	e := xdr.NewEncoder(nil)
 	putFH(e, dir)
 	e.String(name)
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcLookup, e.Bytes())
-	if err != nil {
-		return nil, err
-	}
-	d := xdr.NewDecoder(res)
-	st, _ := d.Uint32()
-	if st != 0 {
+	r := cl.call(ProgNFS, ProcLookup, e.Bytes())
+	if st := r.u32(); st != 0 {
 		return nil, Status(st)
 	}
-	fh, err := d.Opaque()
-	return FH(append([]byte(nil), fh...)), err
+	fh := r.opaque()
+	return fh, r.err
 }
 
 // Getattr returns the attributes of fh.
 func (cl *Client) Getattr(fh FH) (Attr, error) {
 	e := xdr.NewEncoder(nil)
 	putFH(e, fh)
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcGetattr, e.Bytes())
-	if err != nil {
-		return Attr{}, err
-	}
-	d := xdr.NewDecoder(res)
-	st, _ := d.Uint32()
-	if st != 0 {
+	r := cl.call(ProgNFS, ProcGetattr, e.Bytes())
+	if st := r.u32(); st != 0 {
 		return Attr{}, Status(st)
 	}
-	return readFattr(d)
+	a := readFattr(r)
+	return a, r.err
 }
 
 // CreateArgs encodes CREATE (UNCHECKED when guarded is false).
@@ -447,30 +457,23 @@ func CreateArgs(dir FH, name string, guarded bool) []byte {
 }
 
 // ParseCreate decodes a CREATE/MKDIR reply into the new handle.
-func ParseCreate(res []byte) (FH, error) {
-	d := xdr.NewDecoder(res)
-	st, err := d.Uint32()
-	if err != nil {
-		return nil, err
-	}
-	if st != 0 {
-		return nil, Status(st)
-	}
-	has, _ := d.Bool()
-	if !has {
-		return nil, nil
-	}
-	fh, err := d.Opaque()
-	return FH(append([]byte(nil), fh...)), err
-}
+func ParseCreate(res []byte) (FH, error) { return parseCreateFrom(newReader(res, nil)) }
 
 // Create makes a regular file.
 func (cl *Client) Create(dir FH, name string, guarded bool) (FH, error) {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcCreate, CreateArgs(dir, name, guarded))
-	if err != nil {
-		return nil, err
+	r := cl.call(ProgNFS, ProcCreate, CreateArgs(dir, name, guarded))
+	return parseCreateFrom(r)
+}
+
+func parseCreateFrom(r *reader) (FH, error) {
+	if st := r.u32(); st != 0 {
+		return nil, Status(st)
 	}
-	return ParseCreate(res)
+	if !r.flag() {
+		return nil, r.err
+	}
+	fh := r.opaque()
+	return fh, r.err
 }
 
 // MkdirArgs encodes MKDIR.
@@ -484,11 +487,7 @@ func MkdirArgs(dir FH, name string) []byte {
 
 // Mkdir makes a directory.
 func (cl *Client) Mkdir(dir FH, name string) (FH, error) {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcMkdir, MkdirArgs(dir, name))
-	if err != nil {
-		return nil, err
-	}
-	return ParseCreate(res)
+	return parseCreateFrom(cl.call(ProgNFS, ProcMkdir, MkdirArgs(dir, name)))
 }
 
 // DirOpArgs encodes the (dir, name) arguments of REMOVE and RMDIR.
@@ -501,8 +500,7 @@ func DirOpArgs(dir FH, name string) []byte {
 
 // Remove unlinks name.
 func (cl *Client) Remove(dir FH, name string) error {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcRemove, DirOpArgs(dir, name))
-	return statusOnly(res, err)
+	return statusOnly(cl.call(ProgNFS, ProcRemove, DirOpArgs(dir, name)))
 }
 
 // RenameArgs encodes RENAME.
@@ -517,8 +515,7 @@ func RenameArgs(fromDir FH, from string, toDir FH, to string) []byte {
 
 // Rename renames.
 func (cl *Client) Rename(fromDir FH, from string, toDir FH, to string) error {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcRename, RenameArgs(fromDir, from, toDir, to))
-	return statusOnly(res, err)
+	return statusOnly(cl.call(ProgNFS, ProcRename, RenameArgs(fromDir, from, toDir, to)))
 }
 
 // SetattrArgs encodes SETATTR without a guard.
@@ -532,8 +529,7 @@ func SetattrArgs(fh FH, s Sattr) []byte {
 
 // Setattr sets attributes.
 func (cl *Client) Setattr(fh FH, s Sattr) error {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcSetattr, SetattrArgs(fh, s))
-	return statusOnly(res, err)
+	return statusOnly(cl.call(ProgNFS, ProcSetattr, SetattrArgs(fh, s)))
 }
 
 // WriteArgs encodes WRITE.
@@ -555,38 +551,25 @@ type WriteResult struct {
 	Verf      [8]byte
 }
 
-// ParseWrite decodes a WRITE reply.
-func ParseWrite(res []byte) (WriteResult, error) {
-	d := xdr.NewDecoder(res)
-	var r WriteResult
-	var err error
-	if r.Status, err = d.Uint32(); err != nil {
-		return r, err
+func parseWriteFrom(r *reader) (WriteResult, error) {
+	var w WriteResult
+	w.Status = r.u32()
+	skipWcc(r)
+	if w.Status != 0 {
+		return w, r.err
 	}
-	if err = skipWcc(d); err != nil {
-		return r, err
-	}
-	if r.Status != 0 {
-		return r, nil
-	}
-	if r.Count, err = d.Uint32(); err != nil {
-		return r, err
-	}
-	if r.Committed, err = d.Uint32(); err != nil {
-		return r, err
-	}
-	v, err := d.Fixed(8)
-	copy(r.Verf[:], v)
-	return r, err
+	w.Count = r.u32()
+	w.Committed = r.u32()
+	copy(w.Verf[:], r.fixed(8))
+	return w, r.err
 }
+
+// ParseWrite decodes a WRITE reply.
+func ParseWrite(res []byte) (WriteResult, error) { return parseWriteFrom(newReader(res, nil)) }
 
 // Write sends one WRITE.
 func (cl *Client) Write(fh FH, off uint64, stable uint32, data []byte) (WriteResult, error) {
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcWrite, WriteArgs(fh, off, stable, data))
-	if err != nil {
-		return WriteResult{}, err
-	}
-	return ParseWrite(res)
+	return parseWriteFrom(cl.call(ProgNFS, ProcWrite, WriteArgs(fh, off, stable, data)))
 }
 
 // Commit sends COMMIT for the whole file and returns the write verifier.
@@ -595,20 +578,14 @@ func (cl *Client) Commit(fh FH) (status uint32, verf [8]byte, err error) {
 	putFH(e, fh)
 	e.Uint64(0)
 	e.Uint32(0)
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcCommit, e.Bytes())
-	if err != nil {
-		return 0, verf, err
+	r := cl.call(ProgNFS, ProcCommit, e.Bytes())
+	status = r.u32()
+	skipWcc(r)
+	if status != 0 {
+		return status, verf, r.err
 	}
-	d := xdr.NewDecoder(res)
-	if status, err = d.Uint32(); err != nil {
-		return
-	}
-	if err = skipWcc(d); err != nil || status != 0 {
-		return
-	}
-	v, err := d.Fixed(8)
-	copy(verf[:], v)
-	return
+	copy(verf[:], r.fixed(8))
+	return status, verf, r.err
 }
 
 // Read reads count bytes at off.
@@ -617,22 +594,16 @@ func (cl *Client) Read(fh FH, off uint64, count uint32) ([]byte, bool, error) {
 	putFH(e, fh)
 	e.Uint64(off)
 	e.Uint32(count)
-	_, _, res, err := cl.Do(ProgNFS, 3, ProcRead, e.Bytes())
-	if err != nil {
-		return nil, false, err
-	}
-	d := xdr.NewDecoder(res)
-	st, _ := d.Uint32()
-	if err := skipPostOpAttr(d); err != nil {
-		return nil, false, err
-	}
+	r := cl.call(ProgNFS, ProcRead, e.Bytes())
+	st := r.u32()
+	skipPostOpAttr(r)
 	if st != 0 {
-		return nil, false, Status(st)
+		return nil, false, cmp.Or(r.err, error(Status(st)))
 	}
-	_, _ = d.Uint32() // count
-	eof, _ := d.Bool()
-	data, err := d.Opaque()
-	return append([]byte(nil), data...), eof, err
+	r.u32() // count
+	eof := r.flag()
+	data := r.opaque()
+	return data, eof, r.err
 }
 
 // ReadAll reads size bytes from the start in chunks of at most chunk.

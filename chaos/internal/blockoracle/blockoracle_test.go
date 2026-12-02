@@ -43,6 +43,14 @@ func TestTornIsDetectedAndLocated(t *testing.T) {
 	if !ok || from < 300-8 || to != bs-1 {
 		t.Fatalf("span = %d..%d ok=%v", from, to, ok)
 	}
+	// Only a torn block has a span; every other class answers 0, 0, false.
+	for name, blk := range map[string][]byte{
+		"ok": a, "zero": make([]byte, bs), "garbage": bytes.Repeat([]byte{1}, bs), "short": a[:10],
+	} {
+		if f, e, ok := TornSpan(blk); f != 0 || e != 0 || ok {
+			t.Fatalf("%s block: span %d..%d ok=%v", name, f, e, ok)
+		}
+	}
 	flip := append([]byte(nil), a...)
 	flip[100] ^= 1
 	if _, c := Decode(flip); c != ClassTorn {

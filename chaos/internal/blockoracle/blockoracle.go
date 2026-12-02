@@ -142,7 +142,7 @@ func Decode(b []byte) (Header, Class) {
 // starts mid-block is two writes meeting there.
 func TornSpan(b []byte) (from, to int, ok bool) {
 	h, c := Decode(b)
-	if c != ClassTorn || len(b) < MinBlock {
+	if c != ClassTorn { // Decode only says Torn for len(b) >= MinBlock
 		return 0, 0, false
 	}
 	want := make([]byte, len(b)-HeaderSize)

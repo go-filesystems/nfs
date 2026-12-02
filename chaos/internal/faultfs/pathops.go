@@ -19,13 +19,7 @@ const (
 
 // Count returns how many times op has run (failed or not).
 func (f *FS) Count(op Op) int {
-	f.mu.Lock()
-	c := f.counts[op]
-	f.mu.Unlock()
-	if c == nil {
-		return 0
-	}
-	return int(c.Load())
+	return int(f.counter(op).Load())
 }
 
 func (f *FS) DeleteFile(p string) error {

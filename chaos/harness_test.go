@@ -40,9 +40,9 @@ func size(ci, nightly int) int {
 // fail ("remove it from the list"), so the list cannot rot, and a failure that
 // is not listed fails outright: nothing is weakened silently.
 var knownIssues = map[string]string{
-	"I2-verifier-after-error": "go-filesystems/nfs#ISSUE_I2",
-	"I5-dup-sequential":       "go-filesystems/nfs#ISSUE_I5",
-	"I5-dup-inprogress":       "go-filesystems/nfs#ISSUE_I5",
+	"I2-verifier-after-error": "go-filesystems/nfs#57",
+	"I5-dup-sequential":       "go-filesystems/nfs#56",
+	"I5-dup-inprogress":       "go-filesystems/nfs#56",
 }
 
 var (

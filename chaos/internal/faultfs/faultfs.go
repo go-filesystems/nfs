@@ -62,11 +62,16 @@ type FS struct {
 
 // New wraps inner. decide may be nil (no faults) and replaced later with Set.
 func New(inner *osfs.FS, decide Decide) *FS {
-	return &FS{FS: inner, decide: decide, counts: map[Op]*atomic.Int64{}}
+	f := &FS{FS: inner, counts: map[Op]*atomic.Int64{}}
+	f.Set(decide)
+	return f
 }
 
 // Set replaces the decision function.
 func (f *FS) Set(d Decide) {
+	if d == nil {
+		d = passThrough
+	}
 	f.mu.Lock()
 	f.decide = d
 	f.mu.Unlock()
@@ -75,19 +80,25 @@ func (f *FS) Set(d Decide) {
 // Fired reports how many operations were failed.
 func (f *FS) Fired() int64 { return f.fired.Load() }
 
-func (f *FS) act(op Op, size int) Action {
+func passThrough(Op, int, int) Action { return Action{Short: -1} }
+
+// counter returns op's counter, creating it on first use.
+func (f *FS) counter(op Op) *atomic.Int64 {
 	f.mu.Lock()
-	d := f.decide
-	c := f.counts[op]
-	if c == nil {
+	defer f.mu.Unlock()
+	c, ok := f.counts[op]
+	if !ok {
 		c = new(atomic.Int64)
 		f.counts[op] = c
 	}
+	return c
+}
+
+func (f *FS) act(op Op, size int) Action {
+	f.mu.Lock()
+	d := f.decide
 	f.mu.Unlock()
-	n := int(c.Add(1))
-	if d == nil {
-		return Action{Short: -1}
-	}
+	n := int(f.counter(op).Add(1))
 	a := d(op, n, size)
 	if a.Delay > 0 {
 		time.Sleep(a.Delay)
