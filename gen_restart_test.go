@@ -125,6 +125,11 @@ func TestReadOnlyWalkStalesNoHandle(t *testing.T) {
 // included even for a top-level name, and holds no empty set once the path is
 // gone.
 func TestGenTableAncestorIndexShape(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("the ancestor index is missing a set it should have allocated: %v", r)
+		}
+	}()
 	x := &genExport{m: map[string]uint64{}, under: map[string]map[string]struct{}{}}
 	x.put("/a", 1)
 	x.put("/d/e/f", 2)
@@ -141,6 +146,36 @@ func TestGenTableAncestorIndexShape(t *testing.T) {
 	x.del("/d/e/f")
 	if len(x.m) != 0 || len(x.under) != 0 {
 		t.Errorf("after deleting everything: %d entries, %d index sets", len(x.m), len(x.under))
+	}
+}
+
+// The lazy allocations of the table are asserted by what they leave, not left
+// to a nil-map crash: a missing one is a named failure here.
+func TestGenTableLazyAllocation(t *testing.T) {
+	defer func() {
+		if r := recover(); r != nil {
+			t.Fatalf("a lazy allocation of the generation table is missing: %v", r)
+		}
+	}()
+	var g genTable
+	g.init(1)
+	a := g.of(10) // allocates the export map and the export's table
+	if a == nil {
+		t.Fatal("of returned no table for a new export")
+	}
+	if g.ex == nil || a.m == nil || a.under == nil {
+		t.Fatal("of left the export map or the export's maps unallocated")
+	}
+	if g.of(10) != a {
+		t.Fatal("of returned another table for the same export")
+	}
+	if b := g.of(11); b == a || len(g.ex) != 2 {
+		t.Fatalf("a second export shares the first's table: %d tables", len(g.ex))
+	}
+	a.put("/d/f", 1) // allocates the index set of /d
+	a.put("/d/g", 2) // reuses it
+	if set := a.under["/d"]; len(set) != 2 {
+		t.Fatalf("the index set of /d holds %d paths, want 2", len(set))
 	}
 }
 
