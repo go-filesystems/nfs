@@ -43,7 +43,7 @@ func TestMediumFailuresAreNeverAcknowledged(t *testing.T) {
 			if res.Status == 0 {
 				t.Fatalf("a failed %s was acknowledged (fired %d)", c.name, e.ffs.Fired())
 			}
-			w.Fail()
+			w.Reject()
 			if e.ffs.Fired() != 1 {
 				t.Fatalf("fault fired %d times, want 1", e.ffs.Fired())
 			}

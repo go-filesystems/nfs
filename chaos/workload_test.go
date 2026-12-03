@@ -23,14 +23,17 @@ type workload struct {
 	blocksEach  int
 	opsEach     int
 	useUnstable bool
+	allUnstable bool // with useUnstable: never FILE_SYNC
+	commitEvery int  // UNSTABLE writes per COMMIT (0 = 1)
 	shared      bool // every writer uses the same block range
 	seed        uint64
 
 	mu         sync.Mutex
 	counts     map[blockoracle.Kind]int
-	violations []string
+	violations map[string][]string // per invariant
 	okWrites   int
 	failWrites int
+	resent     int // writes sent again after a failed or changed-verifier COMMIT
 	reads      int
 }
 
@@ -46,8 +49,9 @@ func (w *workload) violate(v blockoracle.Violation, format string, a ...any) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	w.counts[v.Kind]++
-	if len(w.violations) < 20 {
-		w.violations = append(w.violations, fmt.Sprintf(format, a...)+": "+v.String())
+	id := invariant(v.Kind)
+	if len(w.violations[id]) < 5 {
+		w.violations[id] = append(w.violations[id], fmt.Sprintf(format, a...)+": "+v.String())
 	}
 }
 
@@ -77,8 +81,27 @@ func (w *workload) verdicts(t *testing.T, prefix string) {
 				n += c
 			}
 		}
-		check(t, prefix+id, n > 0, fmt.Sprintf("%d violations; first: %v", n, w.violations))
+		check(t, prefix+id, n > 0, fmt.Sprintf("%d violations; first: %v", n, w.violations[id]))
 	}
+}
+
+// send writes wr and records what the server said: no reply at all (a transport
+// error) is Fail, an error status or a short count is Reject, and only a full
+// count returns ok.
+func (w *workload) send(cl *nfsclient.Client, wr *blockoracle.Write, mode uint32) (nfsclient.WriteResult, bool) {
+	res, err := cl.Write(w.fh, wr.Offset(), mode, wr.Data())
+	switch {
+	case err != nil:
+		wr.Fail()
+	case res.Status != 0 || int(res.Count) != len(wr.Data()):
+		wr.Reject()
+	default:
+		return res, true
+	}
+	w.mu.Lock()
+	w.failWrites++
+	w.mu.Unlock()
+	return res, false
 }
 
 func (w *workload) writer(id int) {
@@ -89,37 +112,65 @@ func (w *workload) writer(id int) {
 	if w.shared {
 		base = 0
 	}
+	every := max(1, w.commitEvery)
+	var weak []*blockoracle.Write
+	var weakVerf [][8]byte
+	// flush COMMITs the UNSTABLE writes sent so far. A client that does not get a
+	// successful COMMIT with the verifier its WRITEs carried must send the data
+	// again (RFC 1813 §3.3.7): the write is new again and its loss is a failure.
+	flush := func() {
+		if len(weak) == 0 {
+			return
+		}
+		st, verf, err := cl.Commit(w.fh)
+		for i, x := range weak {
+			if err == nil && st == 0 && verf == weakVerf[i] {
+				x.Committed()
+				w.mu.Lock()
+				w.okWrites++
+				w.mu.Unlock()
+				continue
+			}
+			w.mu.Lock()
+			w.resent++
+			w.mu.Unlock()
+			x.Resend()
+			if _, ok := w.send(cl, x, nfsclient.FileSync); ok {
+				x.Ack()
+				w.mu.Lock()
+				w.okWrites++
+				w.mu.Unlock()
+			}
+		}
+		weak, weakVerf = nil, nil
+	}
 	for range w.opsEach {
 		n := 1 + rng.IntN(min(4, w.blocksEach))
 		first := base + rng.IntN(w.blocksEach-n+1)
 		wr := w.tr.Begin(uint32(id+1), first, n)
-		unstable := w.useUnstable && rng.IntN(2) == 0
 		mode := uint32(nfsclient.FileSync)
-		if unstable {
+		if w.useUnstable && (w.allUnstable || rng.IntN(2) == 0) {
 			mode = nfsclient.Unstable
 		}
-		res, err := cl.Write(w.fh, wr.Offset(), mode, wr.Data())
-		if err != nil || res.Status != 0 || int(res.Count) != len(wr.Data()) {
-			wr.Fail()
-			w.mu.Lock()
-			w.failWrites++
-			w.mu.Unlock()
+		res, ok := w.send(cl, wr, mode)
+		if !ok {
 			continue
 		}
 		if res.Committed == nfsclient.Unstable {
 			wr.AckUnstable()
-			st, verf, err := cl.Commit(w.fh)
-			if err != nil || st != 0 || verf != res.Verf {
-				continue // not durable as far as we know
+			weak = append(weak, wr)
+			weakVerf = append(weakVerf, res.Verf)
+			if len(weak) >= every {
+				flush()
 			}
-			wr.Committed()
-		} else {
-			wr.Ack()
+			continue
 		}
+		wr.Ack()
 		w.mu.Lock()
 		w.okWrites++
 		w.mu.Unlock()
 	}
+	flush()
 }
 
 func (w *workload) reader(id int, stop <-chan struct{}) {
@@ -160,6 +211,7 @@ func (w *workload) reader(id int, stop <-chan struct{}) {
 func (w *workload) run(t *testing.T, verifyAddr string) {
 	t.Helper()
 	w.counts = map[blockoracle.Kind]int{}
+	w.violations = map[string][]string{}
 	var wg, rg sync.WaitGroup
 	stop := make(chan struct{})
 	for i := range w.readers {
@@ -182,9 +234,20 @@ func (w *workload) run(t *testing.T, verifyAddr string) {
 	if err != nil {
 		t.Fatalf("final getattr: %v", err)
 	}
-	data, err := cl.ReadAll(w.fh, min(attr.Size, uint64(total*blockSize)), 32*1024)
+	// The size is judged against the writes (an acknowledged write must be inside
+	// it, nothing may lie past the last byte any write targeted), and the file is
+	// read to ITS size, not to the span: bytes where nobody wrote are zeroes or
+	// a violation.
+	for _, v := range w.tr.CheckSize(start, attr.Size) {
+		w.violate(v, "final")
+	}
+	data, err := cl.ReadAll(w.fh, attr.Size, 32*1024)
 	if err != nil {
 		t.Fatalf("final read: %v", err)
+	}
+	if len(data)%blockSize != 0 {
+		w.violate(blockoracle.Violation{Kind: blockoracle.KindUnexpected, Block: len(data) / blockSize,
+			Detail: fmt.Sprintf("file ends mid-block at %d", len(data))}, "final")
 	}
 	got := len(data) / blockSize
 	for _, v := range w.tr.CheckRead(start, 0, data[:got*blockSize]) {

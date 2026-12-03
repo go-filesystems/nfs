@@ -190,9 +190,10 @@ type state int
 
 const (
 	statePending state = iota // issued, no verdict: may or may not have landed
-	stateFailed               // the client saw an error or gave up: indeterminate
+	stateFailed               // the client gave up (timeout, reset): may land at ANY later time
 	stateWeak                 // acknowledged UNSTABLE: not yet durable (see Write.Committed)
 	stateAcked                // acknowledged and durable: must survive
+	stateRejected             // the server REPLIED with an error: must not land after the reply
 )
 
 type attempt struct {
@@ -285,9 +286,29 @@ func (w *Write) AckUnstable() { w.set(stateWeak) }
 // equals the WRITE's has succeeded.
 func (w *Write) Committed() { w.set(stateAcked) }
 
-// Fail records that the write got an error, a timeout or a reset: it may have
-// landed fully, partly or not at all.
+// Fail records that the client gave up on the write with NO reply (a timeout or
+// a reset): it may have landed fully, partly or not at all, and may land late,
+// so its content stays legal for as long as nothing proves otherwise.
 func (w *Write) Fail() { w.set(stateFailed) }
+
+// Reject records that the server REPLIED with an error (or a short count). The
+// reply is an end time: the write may have landed partly BEFORE it, but a
+// server that applies it again afterwards, over a later acknowledged write,
+// has corrupted the file, and the oracle reports that as stale.
+func (w *Write) Reject() { w.set(stateRejected) }
+
+// Resend returns the write to the unanswered state, with a new start, for a
+// client that sends the same bytes again (after a COMMIT verifier change).
+func (w *Write) Resend() {
+	w.t.mu.Lock()
+	w.t.clock++
+	for _, a := range w.attempts {
+		a.st = statePending
+		a.start = w.t.clock
+		a.end = 0
+	}
+	w.t.mu.Unlock()
+}
 
 // Tick returns the logical time now; pass it to [Tracker.CheckRead] as the
 // instant the read STARTED.
@@ -302,9 +323,9 @@ func (t *Tracker) Tick() uint64 {
 // as seen by a reader that started at readStart: some acknowledged write began
 // after a was acknowledged and was itself acknowledged before the read.
 func superseded(list []*attempt, a *attempt, readStart uint64) bool {
-	if a.st != stateAcked {
-		// An unacknowledged write may land late; only an acknowledged one is
-		// ordered against the rest.
+	if a.st == statePending || a.st == stateFailed {
+		// A write with no reply may land late; every answered one (acknowledged,
+		// unstable or rejected) has an end and is ordered against the rest.
 		return false
 	}
 	for _, b := range list {
@@ -390,6 +411,36 @@ func (t *Tracker) CheckMissing(readStart uint64, first, n int) []Violation {
 		if initialSuperseded(t.blocks[blk], readStart) {
 			out = append(out, Violation{KindLost, blk, "past the end of the file where a write acknowledged before the read must be"})
 		}
+	}
+	return out
+}
+
+// CheckSize judges a file size (in bytes) read after the writes: a file must
+// reach the end of the last acknowledged write (shorter is a loss) and must not
+// extend past the last byte any write ever targeted (longer means data was
+// written where nobody asked, e.g. a duplicated or misplaced write).
+func (t *Tracker) CheckSize(readStart, size uint64) []Violation {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []Violation
+	bs := uint64(t.blockSize)
+	lo, hi := uint64(0), uint64(0)
+	for blk, list := range t.blocks {
+		end := uint64(blk+1) * bs
+		hi = max(hi, end)
+		for _, a := range list {
+			if a.st == stateAcked && a.end < readStart {
+				lo = max(lo, end)
+			}
+		}
+	}
+	if size < lo {
+		out = append(out, Violation{KindLost, int(size / bs),
+			fmt.Sprintf("file size %d is below %d, the end of an acknowledged write", size, lo)})
+	}
+	if size > hi {
+		out = append(out, Violation{KindUnexpected, int(hi / bs),
+			fmt.Sprintf("file size %d is past %d, the end of every write ever issued", size, hi)})
 	}
 	return out
 }

@@ -132,6 +132,78 @@ func TestUnacknowledgedWritesMayLandOrNot(t *testing.T) {
 	}
 }
 
+// A write the server answered with an error is ordered by its reply: its bytes
+// are legal until a later write is acknowledged, and stale after (the M9b
+// mutation re-applied such a write over the next acknowledged one).
+func TestRejectedWriteIsSupersededLikeAnAcknowledgedOne(t *testing.T) {
+	tr := NewTracker(1, bs)
+	rejected := tr.Begin(1, 0, 1)
+	rejected.Reject()
+	if v := tr.CheckRead(tr.Tick(), 0, rejected.Data()); len(v) != 0 {
+		t.Fatalf("a rejected write may have landed before its reply: %v", v)
+	}
+	next := tr.Begin(2, 0, 1)
+	next.Ack()
+	if k := kinds(tr.CheckRead(tr.Tick(), 0, rejected.Data())); len(k) != 1 || k[0] != KindStale {
+		t.Fatalf("rejected write over a later acknowledged one: %v", k)
+	}
+	// A write started before the reply is concurrent with it.
+	tr2 := NewTracker(1, bs)
+	early := tr2.Begin(1, 0, 1)
+	late := tr2.Begin(2, 0, 1)
+	early.Reject()
+	late.Ack()
+	if v := tr2.CheckRead(tr2.Tick(), 0, early.Data()); len(v) != 0 {
+		t.Fatalf("concurrent rejected write flagged: %v", v)
+	}
+}
+
+// An unanswered write (timeout, reset) may land at any time, and a resent one
+// is a new, later write.
+func TestResendMakesTheWriteNewAgain(t *testing.T) {
+	tr := NewTracker(1, bs)
+	w := tr.Begin(1, 0, 1)
+	w.AckUnstable()
+	other := tr.Begin(2, 0, 1)
+	other.Ack()
+	if k := kinds(tr.CheckRead(tr.Tick(), 0, w.Data())); len(k) != 1 || k[0] != KindStale {
+		t.Fatalf("unstable write under a later acknowledged one: %v", k)
+	}
+	w.Resend()
+	w.Ack()
+	if k := kinds(tr.CheckRead(tr.Tick(), 0, other.Data())); len(k) != 1 || k[0] != KindStale {
+		t.Fatalf("after the resend the other write is the old one: %v", k)
+	}
+	gaveUp := tr.Begin(3, 0, 1)
+	gaveUp.Fail()
+	later := tr.Begin(4, 0, 1)
+	later.Ack()
+	if v := tr.CheckRead(tr.Tick(), 0, gaveUp.Data()); len(v) != 0 {
+		t.Fatalf("an unanswered write may land late: %v", v)
+	}
+}
+
+func TestCheckSize(t *testing.T) {
+	tr := NewTracker(1, bs)
+	w := tr.Begin(1, 3, 1)
+	w.Ack()
+	pending := tr.Begin(2, 5, 1)
+	_ = pending
+	now := tr.Tick()
+	if v := tr.CheckSize(now, 4*bs); len(v) != 0 {
+		t.Fatalf("exact acknowledged end flagged: %v", v)
+	}
+	if v := tr.CheckSize(now, 6*bs); len(v) != 0 {
+		t.Fatalf("end of the unacknowledged write flagged: %v", v)
+	}
+	if k := kinds(tr.CheckSize(now, 3*bs)); len(k) != 1 || k[0] != KindLost {
+		t.Fatalf("short file: %v", k)
+	}
+	if k := kinds(tr.CheckSize(now, 6*bs+1)); len(k) != 1 || k[0] != KindUnexpected {
+		t.Fatalf("long file: %v", k)
+	}
+}
+
 func TestConcurrentOverlapAllowsEither(t *testing.T) {
 	tr := NewTracker(1, bs)
 	a := tr.Begin(1, 0, 1)

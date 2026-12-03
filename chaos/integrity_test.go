@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/go-filesystems/nfs/chaos/internal/blockoracle"
+	"github.com/go-filesystems/nfs/chaos/internal/faultfs"
 	"github.com/go-filesystems/nfs/chaos/internal/faultproxy"
 )
 
@@ -39,6 +40,41 @@ func TestIntegrityDirect(t *testing.T) {
 		t.Fatalf("workload did nothing: %d writes ok, %d reads", w.okWrites, w.reads)
 	}
 	w.verdicts(t, "direct/")
+}
+
+// The UNSTABLE, COMMIT and whole-file fallback paths: over a driver with no
+// OpenFile and a volume Sync, WRITEs are answered UNSTABLE and batches of them
+// are committed. Plain osfs answers FILE_SYNC to everything and never gets here.
+func TestIntegritySyncedUnstableCommit(t *testing.T) {
+	e := newSyncedEnv(t)
+	w := newWorkload(t, e, e.addr, 21)
+	w.commitEvery = 4
+	w.run(t, e.addr)
+	if w.okWrites == 0 || w.reads == 0 {
+		t.Fatalf("workload did nothing: %d writes ok, %d reads", w.okWrites, w.reads)
+	}
+	w.verdicts(t, "synced/")
+}
+
+// A COMMIT whose Sync fails loses what it was to make durable (faultfs.Synced
+// takes it back). The server must answer the COMMIT with an error so that the
+// client sends the batch again; one that answers success has lost data, and the
+// oracle sees it. One writer: a failed Sync is volume-wide, and the verifier
+// that would tell a second writer about it is the known failure of #57.
+func TestIntegritySyncedCommitSyncFailures(t *testing.T) {
+	e := newSyncedEnv(t)
+	w := newWorkload(t, e, e.addr, 23)
+	w.writers, w.readers = 1, 1
+	w.allUnstable = true
+	w.commitEvery = 3
+	w.opsEach = size(60, 600)
+	w.blocksEach = 64 // wide, so that a lost batch is not hidden by a later overwrite
+	e.ffs.Set(faultfs.EveryNth(faultfs.OpSync, 3, faultfs.ErrIO))
+	w.run(t, e.addr)
+	w.verdicts(t, "synced-commit/")
+	if w.resent == 0 {
+		t.Errorf("no batch was ever resent: the failing Sync never reached a COMMIT (fired %d)", e.ffs.Fired())
+	}
 }
 
 // The same through the fault proxy: delayed and reordered records, CALLs and

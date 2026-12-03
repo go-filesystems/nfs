@@ -3,7 +3,6 @@ package chaos
 import (
 	"bytes"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -48,8 +47,10 @@ func TestI2VerifierAfterIOError(t *testing.T) {
 		{"sync", faultfs.Nth(faultfs.OpSync, 2, faultfs.ErrIO)},
 		{"close", faultfs.Nth(faultfs.OpClose, 2, faultfs.ErrIO)},
 	}
-	var bad []string
+	bad := map[string]string{}
+	var universe []string
 	for _, c := range cases {
+		universe = append(universe, c.name)
 		e := newEnv(t)
 		cl, root := e.client(e.addr)
 		fh, err := cl.Create(root, "v", false)
@@ -74,11 +75,10 @@ func TestI2VerifierAfterIOError(t *testing.T) {
 			t.Fatalf("%s: commit: %d %v", c.name, st, err)
 		}
 		if verf == first.Verf {
-			bad = append(bad, c.name)
+			bad[c.name] = "verifier unchanged after a failed " + c.name
 		}
 	}
-	check(t, "I2-verifier-after-error", len(bad) > 0,
-		"verifier unchanged after a failed "+strings.Join(bad, ", "))
+	checkSubs(t, "I2-verifier-after-error", universe, bad)
 }
 
 // ---------------------------------------------------------------------------
@@ -102,7 +102,8 @@ type dupCase struct {
 func TestI5DuplicateAfterReply(t *testing.T) {
 	e := newEnv(t)
 	cl, root := e.client(e.addr)
-	var bad []string
+	bad := map[string]string{}
+	var universe []string
 
 	file := func(name string, n int) nfsclient.FH {
 		fh, err := cl.Create(root, name, false)
@@ -206,21 +207,25 @@ func TestI5DuplicateAfterReply(t *testing.T) {
 			t.Logf("%s: not supported by this export (status %d); not judged", c.name, nfsclient.StatusOf(first))
 			continue
 		}
-		got := ""
+		// Two sub-cases per operation, judged independently: a regression in one
+		// kind of violation must not hide behind a known failure of the other.
+		universe = append(universe, c.name+"/reply")
+		if !bytes.Equal(first, second) {
+			bad[c.name+"/reply"] = fmt.Sprintf("original status %d, duplicate status %d (a replay must be byte-identical)",
+				nfsclient.StatusOf(first), nfsclient.StatusOf(second))
+		}
 		if c.state != nil {
-			if got, err = c.state(); err != nil {
+			universe = append(universe, c.name+"/clobber")
+			got, err := c.state()
+			if err != nil {
 				t.Fatal(err)
 			}
-		}
-		switch {
-		case c.state != nil && got != c.want:
-			bad = append(bad, fmt.Sprintf("%s: the duplicate re-ran and clobbered a later change: end state %q, want %q", c.name, got, c.want))
-		case !bytes.Equal(first, second):
-			bad = append(bad, fmt.Sprintf("%s: original status %d, duplicate status %d (a replay must be byte-identical)",
-				c.name, nfsclient.StatusOf(first), nfsclient.StatusOf(second)))
+			if got != c.want {
+				bad[c.name+"/clobber"] = fmt.Sprintf("the duplicate re-ran and clobbered a later change: end state %q, want %q", got, c.want)
+			}
 		}
 	}
-	check(t, "I5-dup-sequential", len(bad) > 0, strings.Join(bad, "; "))
+	checkSubs(t, "I5-dup-sequential", universe, bad)
 }
 
 // A duplicate that arrives while the original is STILL EXECUTING, on the same
@@ -273,9 +278,12 @@ func TestI5DuplicateWhileInProgress(t *testing.T) {
 			func() int { return e.ffs.Count(faultfs.OpTruncPath) + e.ffs.Count(faultfs.OpTruncate) }},
 	}
 
-	var bad []string
+	bad := map[string]string{}
+	var universe []string
 	for _, r := range runs {
 		for _, second := range []string{"same connection", "second connection"} {
+			base := r.name + "/" + second
+			universe = append(universe, base+"/replies", base+"/ran-once", base+"/identical")
 			before := r.execs()
 			a, err := nfsclient.Dial(e.addr)
 			if err != nil {
@@ -313,14 +321,14 @@ func TestI5DuplicateWhileInProgress(t *testing.T) {
 				b.Close()
 			}
 			ran := r.execs() - before
-			switch {
-			case ea != nil || eb != nil:
-				bad = append(bad, fmt.Sprintf("%s (%s): reply errors %v / %v", r.name, second, ea, eb))
-			case ran > 1:
-				bad = append(bad, fmt.Sprintf("%s (%s): the server ran it %d times", r.name, second, ran))
-			case !bytes.Equal(ra, rb):
-				bad = append(bad, fmt.Sprintf("%s (%s): replies differ, status %d vs %d", r.name, second,
-					nfsclient.StatusOf(ra), nfsclient.StatusOf(rb)))
+			if ea != nil || eb != nil {
+				bad[base+"/replies"] = fmt.Sprintf("reply errors %v / %v", ea, eb)
+			}
+			if ran > 1 {
+				bad[base+"/ran-once"] = fmt.Sprintf("the server ran it %d times", ran)
+			}
+			if ea == nil && eb == nil && !bytes.Equal(ra, rb) {
+				bad[base+"/identical"] = fmt.Sprintf("replies differ, status %d vs %d", nfsclient.StatusOf(ra), nfsclient.StatusOf(rb))
 			}
 			// Make the next round fresh: the operation succeeded once.
 			e.ffs.Set(nil)
@@ -340,5 +348,5 @@ func TestI5DuplicateWhileInProgress(t *testing.T) {
 		}
 	}
 	e.ffs.Set(nil)
-	check(t, "I5-dup-inprogress", len(bad) > 0, strings.Join(bad, "; "))
+	checkSubs(t, "I5-dup-inprogress", universe, bad)
 }

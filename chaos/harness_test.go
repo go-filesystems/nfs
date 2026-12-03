@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	filesystem "github.com/go-filesystems/interface"
 	nfs "github.com/go-filesystems/nfs"
 	"github.com/go-filesystems/osfs"
 
@@ -39,10 +40,59 @@ func size(ci, nightly int) int {
 // names its tracker issue. A listed invariant that stops failing makes its test
 // fail ("remove it from the list"), so the list cannot rot, and a failure that
 // is not listed fails outright: nothing is weakened silently.
-var knownIssues = map[string]string{
-	"I2-verifier-after-error": "go-filesystems/nfs#57",
-	"I5-dup-sequential":       "go-filesystems/nfs#56",
-	"I5-dup-inprogress":       "go-filesystems/nfs#56",
+//
+// Entries are per SUB-CASE ("<invariant>/<operation>/<kind>"), never per
+// invariant: a new failing sub-case of an invariant that already has a known
+// failure must go red, so each known failure is listed by name.
+var knownIssues = knownFor("go-filesystems/nfs#57",
+	"I2-verifier-after-error/writeat",
+	"I2-verifier-after-error/sync",
+	"I2-verifier-after-error/close",
+).merge(knownFor("go-filesystems/nfs#56",
+	"I5-dup-sequential/CREATE/reply",
+	"I5-dup-sequential/MKDIR/reply",
+	"I5-dup-sequential/SYMLINK/reply",
+	"I5-dup-sequential/LINK/reply",
+	"I5-dup-sequential/REMOVE/reply",
+	"I5-dup-sequential/RMDIR/reply",
+	"I5-dup-sequential/RENAME/reply",
+	"I5-dup-sequential/SETATTR size/reply",
+	"I5-dup-sequential/SETATTR size/clobber",
+	"I5-dup-sequential/WRITE/reply",
+	"I5-dup-sequential/WRITE/clobber",
+	"I5-dup-inprogress/CREATE/same connection/identical",
+	"I5-dup-inprogress/CREATE/second connection/identical",
+	"I5-dup-inprogress/REMOVE/same connection/identical",
+	"I5-dup-inprogress/REMOVE/second connection/identical",
+	"I5-dup-inprogress/RENAME/same connection/ran-once",
+	"I5-dup-inprogress/RENAME/same connection/identical",
+	"I5-dup-inprogress/RENAME/second connection/ran-once",
+	"I5-dup-inprogress/RENAME/second connection/identical",
+	"I5-dup-inprogress/WRITE extending/same connection/ran-once",
+	"I5-dup-inprogress/WRITE extending/same connection/identical",
+	"I5-dup-inprogress/WRITE extending/second connection/ran-once",
+	"I5-dup-inprogress/WRITE extending/second connection/identical",
+	"I5-dup-inprogress/SETATTR size/same connection/ran-once",
+	"I5-dup-inprogress/SETATTR size/same connection/identical",
+	"I5-dup-inprogress/SETATTR size/second connection/ran-once",
+	"I5-dup-inprogress/SETATTR size/second connection/identical",
+))
+
+type known map[string]string
+
+func knownFor(issue string, ids ...string) known {
+	k := known{}
+	for _, id := range ids {
+		k[id] = issue
+	}
+	return k
+}
+
+func (k known) merge(o known) known {
+	for id, issue := range o {
+		k[id] = issue
+	}
+	return k
 }
 
 var (
@@ -82,17 +132,49 @@ func check(t *testing.T, id string, violated bool, detail string) {
 	}
 }
 
+// checkSubs reports every sub-case of an invariant on its own: universe lists
+// all the sub-cases the test judged, bad maps the violated ones to a detail.
+// Each is a subtest keyed "<id>/<sub-case>" in knownIssues, so a NEW failing
+// sub-case goes red even when its invariant already has a known failure, and a
+// known sub-case that starts to pass is reported until it is removed.
+func checkSubs(t *testing.T, id string, universe []string, bad map[string]string) {
+	t.Helper()
+	for _, u := range universe {
+		t.Run(u, func(t *testing.T) {
+			d, violated := bad[u]
+			check(t, id+"/"+u, violated, d)
+		})
+	}
+	for u := range bad {
+		found := false
+		for _, v := range universe {
+			found = found || v == u
+		}
+		if !found {
+			t.Errorf("%s: violation %q is outside the judged sub-cases", id, u)
+		}
+	}
+}
+
 // env is one server over a host directory, optionally with fault injection.
 type env struct {
 	t    *testing.T
 	dir  string
 	ffs  *faultfs.FS
+	syn  *faultfs.Synced // non-nil: the server exports it (no OpenFile, volume Sync)
 	key  []byte
 	srv  *nfs.Server
 	addr string
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvMode(t, false) }
+
+// newSyncedEnv is a server over a driver with no random-access file and a
+// volume Sync: its WRITEs take the whole-file fallback and can be UNSTABLE, and
+// COMMIT syncs. Nothing else reaches that code (see faultfs.Synced).
+func newSyncedEnv(t *testing.T) *env { return newEnvMode(t, true) }
+
+func newEnvMode(t *testing.T, synced bool) *env {
 	t.Helper()
 	dir := t.TempDir()
 	inner, err := osfs.Open(dir)
@@ -105,6 +187,9 @@ func newEnv(t *testing.T) *env {
 		t.Fatal(err)
 	}
 	e := &env{t: t, dir: dir, ffs: faultfs.New(inner, nil), key: key}
+	if synced {
+		e.syn = faultfs.NewSynced(e.ffs)
+	}
 	e.start()
 	t.Cleanup(func() { e.stop() })
 	return e
@@ -119,7 +204,11 @@ func (e *env) start() {
 	if err := srv.SetHandleKey(e.key); err != nil {
 		e.t.Fatal(err)
 	}
-	if err := srv.Export("/", e.ffs, nfs.ReadWrite()); err != nil {
+	var exp filesystem.Filesystem = e.ffs
+	if e.syn != nil {
+		exp = e.syn
+	}
+	if err := srv.Export("/", exp, nfs.ReadWrite()); err != nil {
 		e.t.Fatal(err)
 	}
 	listen := "127.0.0.1:0"

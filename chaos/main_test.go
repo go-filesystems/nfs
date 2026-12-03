@@ -4,10 +4,15 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
+	"syscall"
 	"testing"
 
+	filesystem "github.com/go-filesystems/interface"
 	nfs "github.com/go-filesystems/nfs"
 	"github.com/go-filesystems/osfs"
+
+	"github.com/go-filesystems/nfs/chaos/internal/faultfs"
 )
 
 // Environment of the server-process mode: the test binary re-executes itself
@@ -16,6 +21,7 @@ import (
 const (
 	envServerDir     = "CHAOS_SERVER_DIR"
 	envServerKeyFile = "CHAOS_SERVER_KEYFILE"
+	envServerSynced  = "CHAOS_SERVER_SYNCED"
 )
 
 func TestMain(m *testing.M) {
@@ -36,9 +42,23 @@ func serveForever(dir, keyFile string) error {
 	if err != nil {
 		return err
 	}
-	fs, err := osfs.Open(dir)
+	inner, err := osfs.Open(dir)
 	if err != nil {
 		return err
+	}
+	var fs filesystem.Filesystem = inner
+	if os.Getenv(envServerSynced) == "1" {
+		// The volume mode: no OpenFile, UNSTABLE writes, a Sync. SIGTERM is a
+		// power cut: whatever was not synced is gone, then the process exits.
+		syn := faultfs.NewSynced(faultfs.New(inner, nil))
+		fs = syn
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGTERM)
+		go func() {
+			<-sig
+			syn.Lose()
+			os.Exit(0)
+		}()
 	}
 	srv, err := nfs.New()
 	if err != nil {
