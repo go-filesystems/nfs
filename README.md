@@ -139,17 +139,34 @@ is documented rather than merely implemented. A handle is 60 bytes:
   previous 60-byte layout, which carried no object id, is answered
   `NFS3ERR_STALE` so that the client looks the name up again.
 - **Where the object id comes from.** A driver that implements
-  `nfs.Identifier` (`Identity(path) (ino, gen uint64, ok bool)`) supplies it;
-  failing that, the inode with the birth time of `filesystem.TimesReader`;
-  failing that, a generation the server keeps itself per path and advances on
-  every CREATE, MKDIR, SYMLINK, LINK, REMOVE, RMDIR and RENAME it performs. That
-  last source cannot see a change made behind the server's back, and a new
-  `Server` has a generation of its own, so a driver that can implement
-  `Identifier` or report a birth time should.
+  `nfs.Identifier` (`Identity(path) (ino, gen uint64, ok bool)`) supplies it,
+  as given. Otherwise the object id is a generation the server keeps itself
+  per path (a fresh value, never reused, drawn on first sight and dropped on
+  every CREATE, MKDIR, SYMLINK, LINK, REMOVE, RMDIR and RENAME-over the server
+  performs; a RENAME moves it with the object), with the birth time of
+  `filesystem.TimesReader` mixed in when the driver reports one. The inode is
+  part of the id only when the driver declares it stable by implementing
+  `nfs.InodeStability`: a FAT32 or exFAT inode is the first cluster, which
+  changes when an empty file gets its first data, so those drivers are treated
+  as unstable. The generation table is bounded (2²⁰ paths); at the bound one
+  entry is dropped at random, which can only make a handle stale, never make it
+  name another object.
+- **What the server cannot see.** Without an `Identifier`, a change made
+  behind the server's back, through another protocol or on the host, is seen
+  only through the birth time, when the driver has one. A driver that can
+  implement `Identifier` should. Handles of such a driver go stale across a
+  server restart (the new `Server` has another generation), except the export
+  root, whose identity is fixed.
+- **Hard links.** Each name of a hard-linked file has its own handle. Removing
+  one name makes that name's handle stale; the other names keep theirs.
+- **Concurrency.** RENAME runs exclusively and every other procedure shares a
+  lock with it, so a WRITE queued behind a RENAME of its own object is resolved
+  after the rename and is not answered stale.
 - **Recreating a share.** `nfs.ExportIdentity(id)` mixes an identity of the
   share into the export id. A program that deletes a share and creates another
   under the same name gives each its own identity, and the first one's handles
-  are refused.
+  are refused. It is required when the same image is cloned and exported under
+  one name by two servers, for nothing else tells the two apart.
 - **"Surviving the server" means being detectably stale.** One minted under
   another key is `NFS3ERR_BADHANDLE`; with a shared key
   (`Server.SetHandleKey`) and a driver that reports identity, handles keep

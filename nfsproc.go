@@ -48,32 +48,55 @@ func readRange(args xdr.Decoder) (inflight.Span, bool) {
 
 // nfsProgram builds the NFSv3 program table.
 func (s *Server) nfsProgram() *rpc.Program {
+	// A procedure resolves its handle to a path BEFORE it takes the filesystem
+	// lock, so a RENAME on another connection that ran in between would leave
+	// it holding the old path of an object that is still alive, and it would
+	// answer NFS3ERR_STALE for it. Every procedure therefore runs under the
+	// shared side of renameMu, from handle resolution to its reply, and RENAME
+	// under the exclusive side: a procedure either finishes before the RENAME
+	// starts or resolves after it ends. The order is renameMu, then fsmu, then
+	// the handle table, then the generation table; nothing takes renameMu while
+	// holding another.
+	shared := func(p rpc.Proc) rpc.Proc {
+		return func(c *rpc.Call) rpc.Status {
+			s.renameMu.RLock()
+			defer s.renameMu.RUnlock()
+			return p(c)
+		}
+	}
+	exclusive := func(p rpc.Proc) rpc.Proc {
+		return func(c *rpc.Call) rpc.Status {
+			s.renameMu.Lock()
+			defer s.renameMu.Unlock()
+			return p(c)
+		}
+	}
 	return &rpc.Program{
 		Prog: ProgramNFS,
 		Vers: VersionNFS,
 		Procs: map[uint32]rpc.Proc{
 			procNull:        func(*rpc.Call) rpc.Status { return rpc.StatusSuccess },
-			procGetAttr:     s.procGetAttr,
-			procSetAttr:     s.procSetAttr,
-			procLookup:      s.procLookup,
-			procAccess:      s.procAccess,
-			procReadlink:    s.procReadlink,
-			procRead:        s.procRead,
-			procWrite:       s.procWrite,
-			procCreate:      s.procCreate,
-			procMkdir:       s.procMkdir,
-			procSymlink:     s.procSymlink,
-			procMknod:       s.procMknod,
-			procRemove:      s.procRemove,
-			procRmdir:       s.procRmdir,
-			procRename:      s.procRename,
-			procLink:        s.procLink,
-			procReaddir:     s.procReaddir,
-			procReaddirPlus: s.procReaddirPlus,
-			procFsstat:      s.procFsstat,
-			procFsinfo:      s.procFsinfo,
-			procPathconf:    s.procPathconf,
-			procCommit:      s.procCommit,
+			procGetAttr:     shared(s.procGetAttr),
+			procSetAttr:     shared(s.procSetAttr),
+			procLookup:      shared(s.procLookup),
+			procAccess:      shared(s.procAccess),
+			procReadlink:    shared(s.procReadlink),
+			procRead:        shared(s.procRead),
+			procWrite:       shared(s.procWrite),
+			procCreate:      shared(s.procCreate),
+			procMkdir:       shared(s.procMkdir),
+			procSymlink:     shared(s.procSymlink),
+			procMknod:       shared(s.procMknod),
+			procRemove:      shared(s.procRemove),
+			procRmdir:       shared(s.procRmdir),
+			procRename:      exclusive(s.procRename),
+			procLink:        shared(s.procLink),
+			procReaddir:     shared(s.procReaddir),
+			procReaddirPlus: shared(s.procReaddirPlus),
+			procFsstat:      shared(s.procFsstat),
+			procFsinfo:      shared(s.procFsinfo),
+			procPathconf:    shared(s.procPathconf),
+			procCommit:      shared(s.procCommit),
 		},
 		// READ runs beside other READs (and beside nothing that writes the
 		// same bytes). Every other procedure is answered alone, after

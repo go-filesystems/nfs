@@ -88,20 +88,26 @@ func TestAHandleOutlivesItsServerUnderASharedKey(t *testing.T) {
 	}
 }
 
-// TestAHandleOutlivesItsServerWithABirthTime: a driver that reports an inode and
-// a birth time gives the same identity to a second Server, whose own per-path
-// generation is not needed.
-func TestAHandleOutlivesItsServerWithABirthTime(t *testing.T) {
+// TestABirthTimeAloneDoesNotCarryAHandleToAnotherServer: an inode and a birth
+// time are not a generation (a freed inode is reused, and the birth time has a
+// granule), so a driver with only those gets the server's own generation in
+// every object id, and a second Server answers STALE for a file it did not
+// itself look up. The root has a fixed identity, and keeps working.
+func TestABirthTimeAloneDoesNotCarryAHandleToAnotherServer(t *testing.T) {
 	key, _ := nfs.NewHandleKey()
 	fs := btimeCap{&capFS{memFS: fixture()}}
 	a := keyedServer(t, key, fs)
-	file, st := a.lookup(a.mount("/"), "hello.txt")
+	rootA := a.mount("/")
+	file, st := a.lookup(rootA, "hello.txt")
 	if st != nfs.StatusOK {
 		t.Fatalf("LOOKUP: %v", st)
 	}
 	b := keyedServer(t, key, fs)
-	if _, _, st := b.read(file, 0, 16); st != nfs.StatusOK {
-		t.Fatalf("READ through the first Server's handle = %v, want OK", st)
+	if _, _, st := b.read(file, 0, 16); st != nfs.StatusStale {
+		t.Fatalf("READ through the first Server's handle = %v, want STALE", st)
+	}
+	if st := b.getattr(rootA); st != nfs.StatusOK {
+		t.Fatalf("GETATTR of the root through the first Server's handle = %v, want OK", st)
 	}
 }
 

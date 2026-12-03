@@ -95,6 +95,10 @@ type Server struct {
 	// overlapping ones apart.
 	fsmu *inflight.FSLock
 
+	// renameMu keeps a RENAME from running between a procedure's handle
+	// resolution and its first use of the path; see nfsProgram.
+	renameMu sync.RWMutex
+
 	mu      sync.Mutex
 	byPath  map[string]*export
 	byID    map[uint64]*export

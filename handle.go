@@ -391,29 +391,42 @@ func (s *handleStore) Handle(export uint64, path string, obj objID) []byte {
 // holds another object, and the client holding it would get STALE for a file
 // that still exists. dir says whether the moved object is a directory, which
 // is what decides between the two rows that name it and a walk of the table.
-func (s *handleStore) rename(export uint64, from, to string, dir bool) {
+//
+// obj is the identity of the moved object, read BEFORE the RENAME, and haveObj
+// says it was read. Only the row that carries it follows the object: a path
+// can hold rows of objects that were deleted (a handle stays in the table
+// until it ages out), and those are dropped, not moved, for they name nothing
+// that is alive. The server generation of the path moves with the object (see
+// [genTable.move]), so the moved object's own handle still matches and a dead
+// one still does not. Descendants of a moved directory move with it; the
+// identity compare in attrOf is what refuses the dead ones.
+func (s *handleStore) rename(export uint64, from, to string, dir bool, obj objID, haveObj bool) {
 	if from == to {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.gens.bump(export, to)
-	s.gens.bump(export, from)
+	s.gens.move(export, from, to, dir)
 	move := func(el *list.Element, newPath string) {
 		en := el.Value.(*handleEntry)
 		s.dropPath(en.k, el)
 		en.k.path = newPath
 		s.byPath[en.k] = append(s.byPath[en.k], el)
-		// The object keeps the generation it had, now at its new path, for a
-		// driver that gives none.
-		s.gens.carry(export, newPath, en.id)
+	}
+	// own reports whether a row at from names the moved object itself.
+	own := func(el *list.Element) bool {
+		return haveObj && objID(el.Value.(*handleEntry).id[pathIDSize:]) == obj
 	}
 	if !dir {
 		for _, el := range slices.Clone(s.byPath[handleKey{export, to}]) {
 			s.unlink(el)
 		}
 		for _, el := range slices.Clone(s.byPath[handleKey{export, from}]) {
-			move(el, to)
+			if own(el) {
+				move(el, to)
+			} else {
+				s.unlink(el)
+			}
 		}
 		return
 	}
@@ -423,6 +436,8 @@ func (s *handleStore) rename(export uint64, from, to string, dir bool) {
 		switch {
 		case en.k.export != export:
 		case within(en.k.path, to):
+			s.unlink(el)
+		case en.k.path == from && !own(el):
 			s.unlink(el)
 		case within(en.k.path, from):
 			move(el, to+en.k.path[len(from):])

@@ -101,11 +101,21 @@
 //
 // A handle also carries the identity of the object it names, and a handle whose
 // object is gone is answered NFS3ERR_STALE (RFC 1813 §2.5), whatever now sits at
-// the same path. A driver supplies the identity by implementing [Identifier]
-// (or by reporting an inode with a birth time); otherwise the Server keeps a
-// generation of its own per path, which a new Server does not share, so its
-// clients look their files up again after a rebuild. [ExportIdentity] tells two
-// exports of the same name apart.
+// the same path. A driver supplies the identity by implementing [Identifier].
+// Otherwise the Server always mixes in a generation of its own per path, drawn
+// on first sight and dropped on every CREATE, REMOVE and RENAME-over it
+// performs (bounded: at the bound one entry is dropped, which can only make a
+// handle stale), together with the birth time when the driver reports one; the
+// inode counts only if the driver implements [InodeStability] and says it is
+// stable, which FAT32 and exFAT inodes (a first cluster) are not. A new Server
+// does not share the generation, so such a driver's clients look their files up
+// again after a rebuild; the export root has a fixed identity and survives.
+// A change made behind the Server's back, through another protocol or the host,
+// is seen only through the birth time or an [Identifier].
+//
+// Each name of a hard-linked file has its own handle: removing one name makes
+// that name's handle stale. [ExportIdentity] tells two exports of the same name
+// apart, and is required for cloned images exported under one name.
 //
 // # RPC-with-TLS and who the caller is
 //

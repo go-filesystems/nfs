@@ -16,6 +16,8 @@ type treeFS struct {
 	nopFS
 	dirs   map[string][]string
 	broken map[string]bool
+	// unstatable names entries whose Stat fails.
+	unstatable map[string]bool
 }
 
 func (f treeFS) ListDir(p string) ([]filesystem.DirEntry, error) {
@@ -30,6 +32,9 @@ func (f treeFS) ListDir(p string) ([]filesystem.DirEntry, error) {
 }
 
 func (f treeFS) Stat(p string) (filesystem.Stat, error) {
+	if f.unstatable[p] {
+		return nil, errors.New("medium error")
+	}
 	if _, ok := f.dirs[p]; ok {
 		return filesystem.NewStat(sIFDIR|0o755, 0, 2), nil
 	}
@@ -69,18 +74,28 @@ func (f treeFS) Identity(p string) (uint64, uint64, bool) {
 func TestRediscoverBranches(t *testing.T) {
 	tree := treeFS{
 		dirs: map[string][]string{
-			"/":       {"a", "bad", "slash/name", "."},
+			"/":       {"a", "bad", "slash/name", ".", "unreadable"},
 			"/a":      {"deep"},
 			"/a/deep": {"leaf"},
 			"/bad":    {"never"},
 		},
-		broken: map[string]bool{"/bad": true},
+		broken:     map[string]bool{"/bad": true},
+		unstatable: map[string]bool{"/unreadable": true},
 	}
 
 	t.Run("finds a nested path past a broken directory and a bad name", func(t *testing.T) {
 		b, e, id := twinOf(t, tree, "/a/deep/leaf")
 		if p, ok := b.rediscover(e, id); !ok || p != "/a/deep/leaf" {
 			t.Fatalf("rediscover = (%q, %v)", p, ok)
+		}
+	})
+	t.Run("a path that cannot be read leaves no row", func(t *testing.T) {
+		b, e, id := twinOf(t, tree, "/a/deep/leaf")
+		if _, ok := b.rediscover(e, id); !ok {
+			t.Fatal("rediscover found nothing")
+		}
+		if rows := b.handles.byPath[handleKey{e.id, "/unreadable"}]; len(rows) != 0 {
+			t.Fatalf("the unreadable path has %d rows", len(rows))
 		}
 	})
 	t.Run("the root", func(t *testing.T) {
