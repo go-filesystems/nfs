@@ -1,6 +1,8 @@
 package faultfs
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	filesystem "github.com/go-filesystems/interface"
@@ -45,6 +47,41 @@ func TestSyncedLoseIsAPowerCut(t *testing.T) {
 	s.Lose()
 	if got := content(t, dir, "a"); got != "kept" {
 		t.Fatalf("after a power cut the file is %q", got)
+	}
+}
+
+func TestSyncedLoseRemovesAFileCreatedSinceTheLastSync(t *testing.T) {
+	f, dir := newFS(t, nil)
+	s := NewSynced(f)
+	if err := s.WriteFile("kept", []byte("k"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFile("fresh", []byte("f"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFile("fresh", []byte("ff"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s.Lose()
+	if _, err := os.Stat(filepath.Join(dir, "fresh")); !os.IsNotExist(err) {
+		t.Fatalf("a file created since the last Sync survived a power cut (stat err %v)", err)
+	}
+	if got := content(t, dir, "kept"); got != "k" {
+		t.Fatalf("kept is %q", got)
+	}
+	// A Sync after the cut leaves a later creation durable.
+	if err := s.WriteFile("later", []byte("l"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	s.Lose()
+	if got := content(t, dir, "later"); got != "l" {
+		t.Fatalf("a synced creation is %q after a cut", got)
 	}
 }
 

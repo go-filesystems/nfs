@@ -161,7 +161,7 @@ func pipeConn(t *testing.T) (*Conn, net.Conn) {
 	t.Helper()
 	a, b := net.Pipe()
 	t.Cleanup(func() { a.Close(); b.Close() })
-	return &Conn{c: a, Timeout: time.Second}, b
+	return &Conn{c: a, Timeout: 30 * time.Second}, b
 }
 
 func TestReadRecord(t *testing.T) {

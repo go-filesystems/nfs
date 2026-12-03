@@ -25,12 +25,14 @@ type Synced struct {
 
 	mu   sync.Mutex
 	undo map[string][]byte
+	// created holds the paths that did not exist at the last good Sync.
+	created map[string]bool
 }
 
 // NewSynced wraps fs. Faults are decided by fs's own Decide, so a test keeps
 // using fs.Set.
 func NewSynced(fs *FS) *Synced {
-	return &Synced{FS: fs, undo: map[string][]byte{}}
+	return &Synced{FS: fs, undo: map[string][]byte{}, created: map[string]bool{}}
 }
 
 // WriteFile remembers the content the file had at the last Sync, then writes.
@@ -39,6 +41,10 @@ func (s *Synced) WriteFile(p string, data []byte, perm os.FileMode) error {
 	if _, ok := s.undo[p]; !ok {
 		if old, err := s.FS.ReadFile(p); err == nil {
 			s.undo[p] = old
+		} else {
+			// Created since the last good Sync: a power cut removes it.
+			s.undo[p] = nil
+			s.created[p] = true
 		}
 	}
 	s.mu.Unlock()
@@ -56,6 +62,7 @@ func (s *Synced) Sync() error {
 		return a.Err
 	}
 	clear(s.undo)
+	clear(s.created)
 	return nil
 }
 
@@ -68,7 +75,12 @@ func (s *Synced) Lose() {
 
 func (s *Synced) loseLocked() {
 	for p, old := range s.undo {
+		if s.created[p] {
+			_ = s.FS.FS.DeleteFile(p)
+			continue
+		}
 		_ = s.FS.FS.WriteFile(p, old, 0o644)
 	}
 	clear(s.undo)
+	clear(s.created)
 }

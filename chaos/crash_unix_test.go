@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -160,10 +161,12 @@ func TestSigkillWhileWritesAreInFlight(t *testing.T) {
 	}
 	cl.Close()
 	rng := rand.New(rand.NewPCG(5, 6))
+	cutRounds := 0
 	for round := 0; round < size(6, 40); round++ {
 		midFlight := round%2 == 0
 		var wg sync.WaitGroup
 		var acked sync.Map
+		var cut atomic.Int64 // writes whose reply never came: the kill reached them
 		for id := range writers {
 			wg.Add(1)
 			go func() {
@@ -179,6 +182,7 @@ func TestSigkillWhileWritesAreInFlight(t *testing.T) {
 					switch {
 					case err != nil:
 						w.Fail()
+						cut.Add(1)
 						return
 					case res.Status != 0 || int(res.Count) != len(w.Data()):
 						w.Reject()
@@ -198,6 +202,13 @@ func TestSigkillWhileWritesAreInFlight(t *testing.T) {
 		}
 		wg.Wait()
 		srv.kill() // after the last reply when not mid-flight
+		if midFlight && cut.Load() == 0 {
+			// The writers finished before the kill: this round was a kill
+			// after the writes, and does not count as mid-flight.
+			midFlight = false
+		} else if midFlight {
+			cutRounds++
+		}
 		if _, ok := acked.Load(0); !ok && !midFlight {
 			t.Fatalf("round %d: nothing was acknowledged", round)
 		}
@@ -207,6 +218,10 @@ func TestSigkillWhileWritesAreInFlight(t *testing.T) {
 			return
 		}
 	}
+	if cutRounds == 0 {
+		t.Fatal("no kill ever cut a write off: every 'mid-flight' round was a kill after the writes")
+	}
+	t.Logf("%d mid-flight rounds cut a write off", cutRounds)
 	check(t, "I1-sigkill", false, "")
 }
 

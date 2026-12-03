@@ -113,7 +113,7 @@ func TestIntegrityProxy(t *testing.T) {
 		t.Fatalf("no write succeeded through the proxy; %s", px.Describe())
 	}
 	c := px.Counts()
-	for _, k := range []string{"fragment", "delay", "reorder"} {
+	for _, k := range []string{"fragment", "delay", "reorder", "drop", "reset"} {
 		if c[k] == 0 {
 			t.Fatalf("the proxy never injected %q: %s", k, px.Describe())
 		}

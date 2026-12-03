@@ -2,9 +2,11 @@ package chaos
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/go-filesystems/nfs/chaos/internal/nfsclient"
@@ -155,9 +157,24 @@ func TestModelBased(t *testing.T) {
 // COMMIT and files larger than any single WRITE or 4 KiB block: what one
 // connection writes and commits, another reads, and it matches the model after
 // every operation. One operation at a time, so the model is exact.
+//
+// It runs over osfs (every WRITE FILE_SYNC) and over faultfs.Synced, where
+// UNSTABLE writes, COMMIT and the whole-file fallback are reached; there a power
+// cut follows every COMMIT, which makes durable everything before it, so a
+// COMMIT that does not sync loses data the model still holds.
 func TestModelBasedAcrossConnections(t *testing.T) {
+	for _, synced := range []bool{false, true} {
+		name := "osfs"
+		if synced {
+			name = "synced"
+		}
+		t.Run(name, func(t *testing.T) { modelAcrossConnections(t, synced) })
+	}
+}
+
+func modelAcrossConnections(t *testing.T, synced bool) {
 	for seed := uint64(1); seed <= uint64(size(2, 10)); seed++ {
-		e := newEnv(t)
+		e := newEnvMode(t, synced)
 		const conns = 3
 		cls := make([]*nfsclient.Client, conns)
 		var root nfsclient.FH
@@ -200,6 +217,9 @@ func TestModelBasedAcrossConnections(t *testing.T) {
 						if st, _, err = cl.Commit(fhs[name]); err == nil && st != 0 {
 							failure = fmt.Sprintf("op %d %s: commit status %d", n, what, st)
 						}
+						if err == nil && synced {
+							e.syn.Lose() // a power cut right after the COMMIT
+						}
 					}
 				}
 			} else if k < 8 {
@@ -238,24 +258,66 @@ func TestModelBasedAcrossConnections(t *testing.T) {
 	}
 }
 
-// M3: concurrent overlapping writes. Every WRITE fills one 512-byte block run
-// with a single tag, so after all connections are done each block must hold ONE
-// tag, and a tag that some write to that block carried: a torn block, or a
-// value nobody wrote, is a lost-update or interleaving defect. The workload is
-// concurrent, so the model is not exact; the check is that the final state is
-// one of the legal serialisations per block.
+// M3: concurrent overlapping writes, judged by acknowledgement order. Every
+// WRITE fills a run of 512-byte blocks with one unique 8-byte id, and every
+// write is stamped with a logical clock when it is sent and when it is
+// acknowledged. After all connections are done each block must hold ONE write's
+// id (no tearing), a write that touched that block, and not a write that was
+// acknowledged BEFORE another write to the same block was sent: that later write
+// overwrote it, so seeing it is a lost update or a reordering. A quiet sweep
+// follows the concurrent phase (one connection writes each block, then another
+// does) so the last writer of every block is known exactly, as in blockoracle's
+// `superseded`. In the synced mode some writes are UNSTABLE, writers COMMIT, and
+// a power cut follows the last COMMIT: a COMMIT that did not sync loses them.
 func TestConcurrentOverlappingWritesAreLinearizablePerBlock(t *testing.T) {
-	e := newEnv(t)
+	for _, synced := range []bool{false, true} {
+		name := "osfs"
+		if synced {
+			name = "synced"
+		}
+		t.Run(name, func(t *testing.T) { concurrentOverlap(t, synced) })
+	}
+}
+
+func concurrentOverlap(t *testing.T, synced bool) {
+	e := newEnvMode(t, synced)
 	const blk, blocks, writers = 512, 12, 4
+	type wrec struct{ id, send, ack uint64 }
+	var (
+		mu    sync.Mutex
+		recs  [blocks][]wrec
+		clock atomic.Uint64
+		ids   atomic.Uint64
+	)
+	put := func(cl *nfsclient.Client, fh nfsclient.FH, first, n int, stable uint32) error {
+		id := ids.Add(1)
+		data := make([]byte, n*blk)
+		for i := 0; i < len(data); i += 8 {
+			binary.BigEndian.PutUint64(data[i:], id)
+		}
+		send := clock.Add(1)
+		_, err := cl.Write(fh, uint64(first*blk), stable, data)
+		if err != nil {
+			return err
+		}
+		ack := clock.Add(1)
+		mu.Lock()
+		for b := first; b < first+n; b++ {
+			recs[b] = append(recs[b], wrec{id, send, ack})
+		}
+		mu.Unlock()
+		return nil
+	}
 	cl0, root := e.client(e.addr)
 	fh, err := cl0.Create(root, "hot", true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var mu sync.Mutex
-	legal := make([]map[byte]bool, blocks)
-	for i := range legal {
-		legal[i] = map[byte]bool{0: true}
+	stableFor := func(r *rand.Rand) uint32 {
+		if synced && r.IntN(2) == 0 {
+			return nfsclient.Unstable
+		}
+		return 2
 	}
 	var wg sync.WaitGroup
 	for id := range writers {
@@ -266,21 +328,49 @@ func TestConcurrentOverlappingWritesAreLinearizablePerBlock(t *testing.T) {
 			r := rand.New(rand.NewPCG(uint64(id), 3))
 			for op := 0; op < size(60, 600); op++ {
 				first, n := r.IntN(blocks-2), 1+r.IntN(3)
-				tag := byte(1 + id*60 + op%60)
-				data := bytes.Repeat([]byte{tag}, n*blk)
-				mu.Lock()
-				for b := first; b < first+n; b++ {
-					legal[b][tag] = true
-				}
-				mu.Unlock()
-				if _, err := cl.Write(fh, uint64(first*blk), 2, data); err != nil {
+				if err := put(cl, fh, first, n, stableFor(r)); err != nil {
 					t.Errorf("writer %d: %v", id, err)
 					return
+				}
+				if synced && r.IntN(8) == 0 {
+					if _, _, err := cl.Commit(fh); err != nil {
+						t.Errorf("writer %d commit: %v", id, err)
+						return
+					}
 				}
 			}
 		}()
 	}
 	wg.Wait()
+	// The quiet sweep: write n by connection A is acknowledged before write n+1
+	// by connection B is sent, over every block, twice.
+	// In the synced mode the sweep is UNSTABLE, so only the COMMIT makes it
+	// durable and the power cut after it can tell a COMMIT that did not sync.
+	sweep := uint32(2)
+	if synced {
+		sweep = nfsclient.Unstable
+	}
+	cl1, _ := e.client(e.addr)
+	for pass := 0; pass < 2; pass++ {
+		for b := 0; b < blocks-1; b++ {
+			a, c := cl0, cl1
+			if (b+pass)%2 == 1 {
+				a, c = cl1, cl0
+			}
+			if err := put(a, fh, b, 2, sweep); err != nil {
+				t.Fatal(err)
+			}
+			if err := put(c, fh, b, 1, sweep); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if synced {
+		if _, _, err := cl0.Commit(fh); err != nil {
+			t.Fatal(err)
+		}
+		e.syn.Lose() // a power cut right after the last COMMIT
+	}
 	at, err := cl0.Getattr(fh)
 	if err != nil {
 		t.Fatal(err)
@@ -290,12 +380,40 @@ func TestConcurrentOverlappingWritesAreLinearizablePerBlock(t *testing.T) {
 		t.Fatal(err)
 	}
 	bad := ""
-	for b := 0; b*blk < len(got) && b < blocks && bad == ""; b++ {
-		part := got[b*blk : min((b+1)*blk, len(got))]
-		if !bytes.Equal(part, bytes.Repeat(part[:1], len(part))) {
-			bad = fmt.Sprintf("block %d is torn: it holds more than one write's bytes", b)
-		} else if !legal[b][part[0]] {
-			bad = fmt.Sprintf("block %d holds tag %d, which no write to it carried", b, part[0])
+	for b := 0; b < blocks && bad == ""; b++ {
+		var part []byte
+		if b*blk < len(got) {
+			part = got[b*blk : min((b+1)*blk, len(got))]
+		}
+		var final uint64
+		if len(part) >= 8 {
+			final = binary.BigEndian.Uint64(part)
+		}
+		for i := 0; i+8 <= len(part); i += 8 {
+			if binary.BigEndian.Uint64(part[i:]) != final {
+				bad = fmt.Sprintf("block %d is torn: it holds more than one write's bytes", b)
+				break
+			}
+		}
+		if bad != "" {
+			break
+		}
+		var fin wrec // id 0: the block as it was created, empty
+		found := final == 0
+		for _, r := range recs[b] {
+			if r.id == final {
+				fin, found = r, true
+			}
+		}
+		if !found {
+			bad = fmt.Sprintf("block %d holds id %d, which no write to it carried", b, final)
+			continue
+		}
+		for _, r := range recs[b] {
+			if r.send > fin.ack {
+				bad = fmt.Sprintf("block %d holds write %d (acked at %d), but write %d was sent at %d, after it: a lost update or a reordering", b, final, fin.ack, r.id, r.send)
+				break
+			}
 		}
 	}
 	check(t, "M3-concurrent-overlap", bad != "", bad)

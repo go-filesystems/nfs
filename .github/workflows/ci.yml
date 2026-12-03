@@ -275,7 +275,7 @@ jobs:
         working-directory: nfs/chaos
         env:
           GOMEMLIMIT: 1GiB
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout 15m ./...
       - name: Framing bomb under an address-space limit (no race detector)
         # The server process puts `ulimit -v` (RLIMIT_AS) on itself, which the
         # race detector's address-space reservation forbids, so this runs
@@ -312,7 +312,7 @@ jobs:
           GOMEMLIMIT: 1GiB
           CHAOS_STRICT: "1"
           CHAOS_REPORT: ${{ github.workspace }}/chaos-strict.tsv
-        run: go test -race -count=1 ./...
+        run: go test -race -count=1 -timeout 15m ./...
       - name: Verdict table
         if: always()
         uses: actions/upload-artifact@v4

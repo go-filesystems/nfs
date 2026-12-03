@@ -13,7 +13,9 @@ fact to live with.
 
 ```
 cd chaos
-go test -race ./...                              # CI size
+go test -race -timeout 15m ./...                 # CI size (the suite takes minutes under -race;
+                                                 # always pass an explicit -timeout, the default 10m
+                                                 # is exceeded by -count=20)
 CHAOS_LONG=1 go test -race -timeout 30m ./...    # nightly size
 CHAOS_STRICT=1 CHAOS_REPORT=baseline.tsv go test ./...   # known failures FAIL; verdict table written
 go test -run=NONE -fuzz=FuzzProxySequence -fuzztime=2m .
