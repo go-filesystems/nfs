@@ -244,6 +244,84 @@ jobs:
           done
 
   # ----------------------------------------------------------------------
+  # chaos — the data-integrity and chaos harness (chaos/README.md). It is its
+  # own module, so the core module's coverage gate and dependency set are
+  # untouched. CI sizes; CHAOS_LONG=1 is the nightly size. The run is under a
+  # Go memory limit so a regression in a bound fails the job instead of the
+  # runner. Known baseline failures are listed in chaos/harness_test.go with
+  # their issue and SKIP; CHAOS_STRICT=1 turns them into failures.
+  # ----------------------------------------------------------------------
+  chaos:
+    name: chaos harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: nfs
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: nfs/chaos/go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: nfs/chaos/go.mod
+      - name: go.mod is tidy
+        working-directory: nfs/chaos
+        run: go mod tidy -diff
+      - name: Vet
+        working-directory: nfs/chaos
+        run: go vet ./...
+      - name: Test (race, memory-limited; includes the committed fuzz corpus)
+        working-directory: nfs/chaos
+        env:
+          GOMEMLIMIT: 1GiB
+        run: go test -race -count=1 -timeout 15m ./...
+      - name: Framing bomb under an address-space limit (no race detector)
+        # The server process puts `ulimit -v` (RLIMIT_AS) on itself, which the
+        # race detector's address-space reservation forbids, so this runs
+        # without -race. CHAOS_REQUIRE_LIMIT makes a skip a failure.
+        working-directory: nfs/chaos
+        env:
+          CHAOS_REQUIRE_LIMIT: "1"
+        run: go test -count=1 -v -run '^TestFramingBombUnderAddressSpaceLimit$' .
+
+  # ----------------------------------------------------------------------
+  # chaos-strict — the same suite with the known failures turned into
+  # failures (CHAOS_STRICT=1) and the verdict table kept as an artifact. It is
+  # NOT a required check: it is red for as long as go-filesystems/nfs#56 and #57
+  # are open, and shows which invariants still fail on the current server.
+  # ----------------------------------------------------------------------
+  chaos-strict:
+    name: chaos harness (strict, not required)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: nfs
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: nfs/chaos/go.mod
+          check-latest: true
+          cache: true
+          cache-dependency-path: nfs/chaos/go.mod
+      - name: Test (strict)
+        working-directory: nfs/chaos
+        env:
+          GOMEMLIMIT: 1GiB
+          CHAOS_STRICT: "1"
+          CHAOS_REPORT: ${{ github.workspace }}/chaos-strict.tsv
+        run: go test -race -count=1 -timeout 15m ./...
+      - name: Verdict table
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-strict-verdicts
+          path: ${{ github.workspace }}/chaos-strict.tsv
+          if-no-files-found: ignore
+
+  # ----------------------------------------------------------------------
   # fat32demo — the real-image harness. It imports the fat32 driver, so it is
   # its own module, keeping the core module free of any driver dependency
   # (the same split detect/fat32reg uses).
