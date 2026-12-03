@@ -85,6 +85,39 @@ func TestSyncedLoseRemovesAFileCreatedSinceTheLastSync(t *testing.T) {
 	}
 }
 
+// A read that fails for another reason than "no such file" says nothing about
+// the file being new: a power cut must not delete a file that existed.
+func TestSyncedReadFaultOnAnExistingFileIsNotACreation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads a mode 000 file")
+	}
+	f, dir := newFS(t, nil)
+	s := NewSynced(f)
+	if err := s.WriteFile("old", []byte("durable"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "old")
+	if err := os.Chmod(p, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.WriteFile("old", []byte("new"), 0o644); err == nil {
+		t.Fatal("WriteFile succeeded although the old content could not be read")
+	}
+	s.Lose()
+	if _, err := os.Stat(p); err != nil {
+		t.Fatalf("a power cut deleted a file that existed: %v", err)
+	}
+	if err := os.Chmod(p, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := content(t, dir, "old"); got != "durable" {
+		t.Fatalf("after a power cut the file is %q, want the durable content", got)
+	}
+}
+
 func TestSyncedFailedSyncTakesBackWhatWasNotSynced(t *testing.T) {
 	f, dir := newFS(t, nil)
 	s := NewSynced(f)
