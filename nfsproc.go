@@ -194,11 +194,8 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 		objAttr, objSt = s.attrFor(e, full)
 	}
 	s.fsmu.Unlock()
-	if dirSt == StatusStale {
-		c.Res.Uint32(uint32(StatusStale))
-		c.Res.Bool(false)
-		return rpc.StatusSuccess
-	}
+	// A stale directory leaves objSt == dirSt, so it is answered here: the status
+	// and an absent post_op_attr.
 	if objSt != StatusOK {
 		c.Res.Uint32(uint32(objSt))
 		encodePostOp(c.Res, dirAttr, dirSt)
