@@ -119,30 +119,41 @@ is documented rather than merely implemented. A handle is 60 bytes:
 ```
 [0:4)   magic + version   rejects a handle from another layout
 [4:12)  export id         which export this handle belongs to
-[12:20) epoch             random per server process
-[20:28) slot              dense index into this process's path table
-[28:60) HMAC-SHA256       over bytes [0:28) with a per-process random key
+[12:28) path id           keyed hash of (export id, path)
+[28:44) object id         the object itself: inode and generation
+[44:60) HMAC-SHA256       over bytes [0:44), truncated to 128 bits
 ```
 
-- **It discloses nothing.** No path — paths do not fit in 64 bytes and would
-  leak the tree's shape to anyone watching the wire — and no inode number
-  either: on FAT32 the "inode" is the first cluster, which is `0` for every
-  empty file. All a handle reveals is "the *N*th path this server was asked
-  about".
-- **It cannot be forged.** Without the MAC, the slot is a small integer a
-  client could walk to enumerate every path the server ever resolved,
-  including outside the export it mounted. With it, a handle the server did
-  not mint fails in constant time (`hmac.Equal`) and is answered
-  `NFS3ERR_BADHANDLE`.
-- **"Surviving the server" means being detectably stale.** A handle cannot
-  outlive this process's in-memory table, so one minted before a restart must
-  be *rejected*, never reinterpreted. The random epoch guarantees that: old
-  handles fail the epoch check and are answered `NFS3ERR_STALE`, which is
-  precisely the signal RFC 1813 designed — the client drops its cache and
-  walks down from the mount root again. That is a working mount across a
-  restart with zero risk of a stale handle resolving to the wrong file. A
-  persistent variant (stable key plus a table checkpoint) fits the same 60
-  bytes without a format change.
+- **It names an object.** The path id finds where the object is expected to
+  be; the object id is compared with whatever is there in every procedure, and
+  a handle whose object is gone — removed, replaced by a rename, recreated
+  under the same name, or on another filesystem — is answered
+  `NFS3ERR_STALE` (RFC 1813 §2.5, §2.6). An object that is only renamed keeps
+  its handle.
+- **It discloses nothing it should not.** No path — paths do not fit in 64
+  bytes and would leak the tree's shape to anyone watching the wire. The
+  object id is what every NFS server puts in a handle (an inode and a
+  generation), under a MAC.
+- **It cannot be forged.** A handle the server did not mint fails in constant
+  time (`hmac.Equal`) and is answered `NFS3ERR_BADHANDLE`. A handle of the
+  previous 60-byte layout, which carried no object id, is answered
+  `NFS3ERR_STALE` so that the client looks the name up again.
+- **Where the object id comes from.** A driver that implements
+  `nfs.Identifier` (`Identity(path) (ino, gen uint64, ok bool)`) supplies it;
+  failing that, the inode with the birth time of `filesystem.TimesReader`;
+  failing that, a generation the server keeps itself per path and advances on
+  every CREATE, MKDIR, SYMLINK, LINK, REMOVE, RMDIR and RENAME it performs. That
+  last source cannot see a change made behind the server's back, and a new
+  `Server` has a generation of its own, so a driver that can implement
+  `Identifier` or report a birth time should.
+- **Recreating a share.** `nfs.ExportIdentity(id)` mixes an identity of the
+  share into the export id. A program that deletes a share and creates another
+  under the same name gives each its own identity, and the first one's handles
+  are refused.
+- **"Surviving the server" means being detectably stale.** One minted under
+  another key is `NFS3ERR_BADHANDLE`; with a shared key
+  (`Server.SetHandleKey`) and a driver that reports identity, handles keep
+  working across a restart.
 - **The handle table is bounded, with LRU eviction.** It holds at most 2²⁰
   paths; past that the least recently used entry is dropped, so a client
   walking a huge tree cannot make the server refuse every new path for ever.

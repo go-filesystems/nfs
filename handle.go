@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
+	"slices"
 	"sync"
 	"time"
 )
@@ -29,29 +30,33 @@ import (
 //     handle is a guessable index or an encoded path, a client can synthesise
 //     one and reach something that was never exported.
 //  3. Stable while it is valid, and *detectably* invalid otherwise. Silently
-//     aliasing a stale handle onto a different file is the one failure mode
-//     that corrupts data instead of returning an error.
+//     a stale handle must answer NFS3ERR_STALE (RFC 1813 §2.5), never resolve
+//     to a different file.
 //
 // # What is not in it
 //
 // Not the path. Paths do not fit — 64 bytes is less than one deep path, let
 // alone one plus a MAC — and a path in a handle leaks the tree's shape and
-// naming to anyone watching the wire. Not the inode number either: on a
-// FAT32 image the "inode" is the first cluster, which is 0 for every empty
-// file, so it is neither unique nor safe to dereference.
+// naming to anyone watching the wire. Not the inode number on its own either:
+// on a FAT32 image the "inode" is the first cluster, which is 0 for every empty
+// file, so it is neither unique nor safe to dereference; it is only ever one
+// half of the object id, beside a generation or a birth time.
 //
-// # What is in it: 60 bytes, three fields and a MAC
+// # What is in it: 60 bytes, four fields and a MAC
 //
 //	[0:4)   magic + version  — rejects a handle from another protocol/layout
 //	[4:12)  export id        — which export; keyed hash of the export path
+//	                           (and of the export's identity, see [ExportIdentity])
 //	[12:28) path id          — keyed hash of (export id, path)
-//	[28:60) HMAC-SHA256      — over bytes [0:28) with the handle key
+//	[28:44) object id        — the object itself: inode and generation (or birth
+//	                           time), see identity.go
+//	[44:60) MAC              — HMAC-SHA256 over bytes [0:44), truncated to 128 bits
 //
-// The path lives only in server memory, in a table the path id indexes. The
-// handle discloses nothing a client could read back: both ids are HMACs
-// under a key the client never sees, so they reveal no names, no depth and
-// no sizes — only whether two handles name the same file, which the client
-// knows anyway.
+// The path lives only in server memory, in a table the (path id, object id)
+// pair indexes. The handle discloses nothing a client could read back: the
+// ids are HMACs under a key the client never sees, and the object id is what
+// every NFS server puts in a handle (an inode and a generation), so they
+// reveal no names, no depth and no sizes.
 //
 // The MAC is what makes the handle safe to dereference: a handle the server
 // did not mint fails in constant time and is answered NFS3ERR_BADHANDLE.
@@ -76,16 +81,25 @@ import (
 //
 // # Stale, and what survives what
 //
-// A MAC-valid handle whose path no longer exists — deleted, renamed, or on
-// an export that is gone — is answered NFS3ERR_STALE, which is precisely the
-// signal RFC 1813 designed for it: the client discards its cache and looks
-// the name up again. It can never resolve to a different file: the path id
-// is the hash of the very path it names, so a new file at that path is, to
-// NFSv3, the same name — exactly what a path-addressed server serves anyway.
+// A MAC-valid handle whose object no longer exists — deleted, replaced by a
+// rename, recreated under the same name, or on an export that is gone — is
+// answered NFS3ERR_STALE, which is precisely the signal RFC 1813 §2.5 designed
+// for it: the client discards its cache and looks the name up again. It never
+// resolves to another object: the handle carries the object's identity, and
+// every procedure compares it with the identity of whatever now sits at the
+// path, under the filesystem lock, in the Stat it makes anyway.
+//
+// An object that is renamed keeps its handle: RENAME re-points the table entry
+// of the object (and of everything under a renamed directory) at the new path.
 //
 // A handle minted under a different key fails the MAC and is
 // NFS3ERR_BADHANDLE. Without [Server.SetHandleKey] that is every handle
-// after a restart.
+// after a restart. A handle of the previous layout (magic 4, which carried no
+// object id) is answered NFS3ERR_STALE instead: it was minted by this very
+// program before an upgrade, so it is not malformed, and STALE is the answer
+// that makes a client look the name up again where BADHANDLE is an I/O error
+// to it. Nothing is dereferenced for it, so it discloses no more than the
+// public magic.
 //
 // # Growth
 //
@@ -105,8 +119,23 @@ const handleSize = 60
 
 // handleMagic tags the layout. Bumping the low byte is how a layout change
 // makes old handles fail closed instead of being misread; 3 was the
-// slot-numbered layout up to v0.4.0.
-const handleMagic uint32 = 0x4E465304 // "NFS\x04"
+// slot-numbered layout up to v0.4.0, 4 the layout without an object id.
+const handleMagic uint32 = 0x4E465305 // "NFS\x05"
+
+// handleMagicV4 is the previous layout, recognised only to answer it STALE.
+const handleMagicV4 uint32 = 0x4E465304
+
+// macSize is the width of the handle MAC: HMAC-SHA256 truncated to 128 bits,
+// which RFC 2104 §5 allows down to half the hash length.
+const macSize = 16
+
+// Offsets of the handle's fields.
+const (
+	offExport = 4
+	offPath   = 12
+	offObj    = 28
+	offMAC    = 44
+)
 
 // HandleKeySize is the least a key given to [Server.SetHandleKey] may hold,
 // and the size [NewHandleKey] draws: the full block of HMAC-SHA256.
@@ -118,6 +147,18 @@ const pathIDSize = 16
 
 // pathID is the keyed hash naming one path of one export.
 type pathID [pathIDSize]byte
+
+// handleID is what a handle names in the table: the path id and the object id
+// together. Two handles of one path, minted for two objects that sat there one
+// after the other, are two entries.
+type handleID [pathIDSize + objIDSize]byte
+
+func mkHandleID(p pathID, o objID) handleID {
+	var id handleID
+	copy(id[:pathIDSize], p[:])
+	copy(id[pathIDSize:], o[:])
+	return id
+}
 
 // maxHandles bounds the path table. One million distinct paths is far past
 // any image the fleet's drivers open, and small enough that a client walking
@@ -170,15 +211,24 @@ type handleStore struct {
 
 	// mu guards the table and its LRU order. lru's front is the most
 	// recently used entry; every list element's Value is a *handleEntry.
-	mu     sync.Mutex
-	byID   map[pathID]*list.Element
-	byPath map[handleKey]*list.Element
+	mu sync.Mutex
+	// byID finds the row a handle names; byPath lists the rows that currently
+	// name a path (a path has several while handles of objects that once sat
+	// there are alive), so a RENAME of one file re-points its rows without
+	// walking the table.
+	byID   map[handleID]*list.Element
+	byPath map[handleKey][]*list.Element
 	lru    *list.List
+
+	// gens is the per-path generation of drivers that give no object identity;
+	// see identity.go.
+	gens genTable
 }
 
-// handleEntry is one table row.
+// handleEntry is one table row. k.path is where the object is NOW: a RENAME
+// moves it, and the handle keeps working.
 type handleEntry struct {
-	id pathID
+	id handleID
 	k  handleKey
 }
 
@@ -202,14 +252,18 @@ func newHandleStore() (*handleStore, error) {
 // newHandleStoreWith builds a store around a given key. The key is copied: a
 // caller that later scrubs or reuses its slice must not change this one.
 func newHandleStoreWith(key []byte, epoch uint64) *handleStore {
-	return &handleStore{
+	s := &handleStore{
 		key:    bytes.Clone(key),
 		epoch:  epoch,
 		max:    maxHandles,
-		byID:   make(map[pathID]*list.Element),
-		byPath: make(map[handleKey]*list.Element),
+		byID:   make(map[handleID]*list.Element),
+		byPath: make(map[handleKey][]*list.Element),
 		lru:    list.New(),
 	}
+	var e [8]byte
+	binary.BigEndian.PutUint64(e[:], epoch)
+	s.gens.init(binary.BigEndian.Uint64(s.hmacOf(domainGen, e[:])))
+	return s
 }
 
 // Domain labels keep the three uses of the one key apart: no export id can
@@ -218,6 +272,7 @@ const (
 	domainExport = "nfs export id\x00"
 	domainPath   = "nfs path id\x00"
 	domainHandle = "nfs handle mac\x00"
+	domainGen    = "nfs generation salt\x00"
 )
 
 // hmacOf computes HMAC-SHA256 under the store's key.
@@ -234,8 +289,17 @@ func (s *handleStore) hmacOf(domain string, parts ...[]byte) []byte {
 // of the key and the path only — not of the order exports were added in — so
 // a Server that adds, removes or reorders exports keeps the handles of the
 // ones it kept. It is also the FSINFO/GETATTR fsid.
-func (s *handleStore) exportID(path string) uint64 {
-	return binary.BigEndian.Uint64(s.hmacOf(domainExport, []byte(path)))
+//
+// ident is the export's identity (see [ExportIdentity]): empty for an export
+// that gave none, otherwise mixed in with its length, so that no (path,
+// identity) pair can be spelled as another.
+func (s *handleStore) exportID(path string, ident []byte) uint64 {
+	if len(ident) == 0 {
+		return binary.BigEndian.Uint64(s.hmacOf(domainExport, []byte(path)))
+	}
+	var n [8]byte
+	binary.BigEndian.PutUint64(n[:], uint64(len(ident)))
+	return binary.BigEndian.Uint64(s.hmacOf(domainExport, n[:], ident, []byte(path)))
 }
 
 // idFor derives the path id. The export id is fixed-width and comes first,
@@ -248,45 +312,128 @@ func (s *handleStore) idFor(export uint64, path string) pathID {
 	return id
 }
 
-// mac computes the authenticator over the first 28 bytes of a handle.
+// mac computes the authenticator over the first 44 bytes of a handle.
 func (s *handleStore) mac(prefix []byte) []byte {
-	return s.hmacOf(domainHandle, prefix)
+	return s.hmacOf(domainHandle, prefix)[:macSize]
 }
 
-// learn records a path in the table, so that its handle resolves, and
-// returns its id.
-func (s *handleStore) learn(export uint64, path string) pathID {
+// unlink removes one row from every index. The caller holds mu.
+func (s *handleStore) unlink(el *list.Element) {
+	en := s.lru.Remove(el).(*handleEntry)
+	delete(s.byID, en.id)
+	s.dropPath(en.k, el)
+}
+
+// dropPath removes el from the rows listed under k. The caller holds mu.
+func (s *handleStore) dropPath(k handleKey, el *list.Element) {
+	rows := s.byPath[k]
+	for i, r := range rows {
+		if r == el {
+			rows[i] = rows[len(rows)-1]
+			rows[len(rows)-1] = nil
+			rows = rows[:len(rows)-1]
+			break
+		}
+	}
+	if len(rows) == 0 {
+		delete(s.byPath, k)
+	} else {
+		s.byPath[k] = rows
+	}
+}
+
+// learn records an object found at a path in the table, so that its handle
+// resolves, and returns its id.
+func (s *handleStore) learn(export uint64, path string, obj objID) handleID {
 	k := handleKey{export: export, path: path}
+	id := mkHandleID(s.idFor(export, path), obj)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if el, ok := s.byPath[k]; ok {
+	if el, ok := s.byID[id]; ok {
 		s.lru.MoveToFront(el)
-		return el.Value.(*handleEntry).id
+		if en := el.Value.(*handleEntry); en.k != k {
+			s.dropPath(en.k, el)
+			en.k = k
+			s.byPath[k] = append(s.byPath[k], el)
+		}
+		return id
 	}
 	// max is at least 1 (see newHandleStoreWith), so Back is never nil here.
-	for len(s.byPath) >= s.max {
-		old := s.lru.Remove(s.lru.Back()).(*handleEntry)
-		delete(s.byPath, old.k)
-		delete(s.byID, old.id)
+	for len(s.byID) >= s.max {
+		s.unlink(s.lru.Back())
 	}
-	id := s.idFor(export, path)
 	el := s.lru.PushFront(&handleEntry{id: id, k: k})
-	s.byPath[k] = el
 	s.byID[id] = el
+	s.byPath[k] = append(s.byPath[k], el)
 	return id
 }
 
-// Handle returns the handle naming path within export, recording the path
-// so the handle resolves. The same key, export and path always yield the
-// same bytes, in this Server and in any other holding the key.
-func (s *handleStore) Handle(export uint64, path string) []byte {
-	id := s.learn(export, path)
+// Handle returns the handle naming the object obj found at path within
+// export, recording it so the handle resolves. The same key, export, path and
+// object always yield the same bytes, in this Server and in any other holding
+// the key.
+func (s *handleStore) Handle(export uint64, path string, obj objID) []byte {
+	id := s.learn(export, path, obj)
 	h := make([]byte, handleSize)
 	binary.BigEndian.PutUint32(h[0:4], handleMagic)
-	binary.BigEndian.PutUint64(h[4:12], export)
-	copy(h[12:28], id[:])
-	copy(h[28:], s.mac(h[0:28]))
+	binary.BigEndian.PutUint64(h[offExport:offPath], export)
+	copy(h[offPath:offMAC], id[:])
+	copy(h[offMAC:], s.mac(h[:offMAC]))
 	return h
+}
+
+// rename follows an object across a RENAME of from to to, which the driver
+// has just done: the handles of the renamed object (and, when it is a
+// directory, of everything under it) now name its new path, and the handles
+// of whatever sat at the destination are dropped, for that object is gone.
+//
+// Without it a handle for the moved object would name a path that is empty or
+// holds another object, and the client holding it would get STALE for a file
+// that still exists. dir says whether the moved object is a directory, which
+// is what decides between the two rows that name it and a walk of the table.
+func (s *handleStore) rename(export uint64, from, to string, dir bool) {
+	if from == to {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.gens.bump(export, to)
+	s.gens.bump(export, from)
+	move := func(el *list.Element, newPath string) {
+		en := el.Value.(*handleEntry)
+		s.dropPath(en.k, el)
+		en.k.path = newPath
+		s.byPath[en.k] = append(s.byPath[en.k], el)
+		// The object keeps the generation it had, now at its new path, for a
+		// driver that gives none.
+		s.gens.carry(export, newPath, en.id)
+	}
+	if !dir {
+		for _, el := range slices.Clone(s.byPath[handleKey{export, to}]) {
+			s.unlink(el)
+		}
+		for _, el := range slices.Clone(s.byPath[handleKey{export, from}]) {
+			move(el, to)
+		}
+		return
+	}
+	for el := s.lru.Front(); el != nil; {
+		next := el.Next()
+		en := el.Value.(*handleEntry)
+		switch {
+		case en.k.export != export:
+		case within(en.k.path, to):
+			s.unlink(el)
+		case within(en.k.path, from):
+			move(el, to+en.k.path[len(from):])
+		}
+		el = next
+	}
+}
+
+// within reports whether p is dir or lies below it.
+func within(p, dir string) bool {
+	return p == dir || (len(p) > len(dir) && p[len(dir)] == '/' && p[:len(dir)] == dir)
 }
 
 // Resolve validates a handle and returns what it names.
@@ -294,46 +441,58 @@ func (s *handleStore) Handle(export uint64, path string) []byte {
 // The checks run cheapest-first, but the MAC is compared with [hmac.Equal]
 // so a client cannot time its way to a valid authenticator. A handle that is
 // malformed or not authentic is (handleKey{}, false, false): the caller
-// answers NFS3ERR_BADHANDLE, and nothing on the wire tells an attacker which
+// answers NFS3ERR_BADHANDLE, and nothing on the wire tells a client which
 // check failed.
 //
 // An AUTHENTIC handle this store has no entry for is reported stale, with
 // k.export set: it was minted with this key — by this Server before the path
 // went away, or by another Server sharing the key — and the caller may look
 // for the path (see [Server.rediscover]) before answering NFS3ERR_STALE.
-func (s *handleStore) Resolve(h []byte) (k handleKey, stale bool, ok bool) {
+//
+// obj is the object identity the handle carries; the caller compares it with
+// the identity of what sits at the path, under the filesystem lock (see
+// [Server.attrOf]).
+//
+// A handle of the previous layout is (handleKey{}, objID{}, true, false): no
+// export is named, so the caller answers NFS3ERR_STALE.
+func (s *handleStore) Resolve(h []byte) (k handleKey, obj objID, stale bool, ok bool) {
 	if len(h) != handleSize {
-		return handleKey{}, false, false
+		return handleKey{}, objID{}, false, false
 	}
-	if binary.BigEndian.Uint32(h[0:4]) != handleMagic {
-		return handleKey{}, false, false
+	switch binary.BigEndian.Uint32(h[0:4]) {
+	case handleMagic:
+	case handleMagicV4:
+		return handleKey{}, objID{}, true, false
+	default:
+		return handleKey{}, objID{}, false, false
 	}
-	if !hmac.Equal(h[28:], s.mac(h[0:28])) {
-		return handleKey{}, false, false
+	if !hmac.Equal(h[offMAC:], s.mac(h[:offMAC])) {
+		return handleKey{}, objID{}, false, false
 	}
 	// Past this point the handle was minted with this key, so the remaining
-	// fields are trusted inputs, not attacker inputs.
-	export := binary.BigEndian.Uint64(h[4:12])
-	id := handleID(h)
+	// fields are trusted inputs, not client inputs.
+	export := binary.BigEndian.Uint64(h[offExport:offPath])
+	id := idOf(h)
+	copy(obj[:], h[offObj:offMAC])
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el, known := s.byID[id]
 	if !known || el.Value.(*handleEntry).k.export != export {
-		return handleKey{export: export}, true, false
+		return handleKey{export: export}, obj, true, false
 	}
 	s.lru.MoveToFront(el)
-	return el.Value.(*handleEntry).k, false, true
+	return el.Value.(*handleEntry).k, obj, false, true
 }
 
-// handleID extracts the path id of a handle Resolve has authenticated.
-func handleID(h []byte) pathID {
-	var id pathID
-	copy(id[:], h[12:28])
+// idOf extracts the table id of a handle Resolve has authenticated.
+func idOf(h []byte) handleID {
+	var id handleID
+	copy(id[:], h[offPath:offMAC])
 	return id
 }
 
 // lookupID reports what an id names, if the table knows it.
-func (s *handleStore) lookupID(id pathID) (handleKey, bool) {
+func (s *handleStore) lookupID(id handleID) (handleKey, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	el, ok := s.byID[id]
@@ -347,10 +506,11 @@ func (s *handleStore) lookupID(id pathID) (handleKey, bool) {
 // fileID returns the synthetic fileid for a path (see attr.go): the top bit
 // set, the rest from the path id. It is derived, not counted, so it is the
 // same in every Server sharing the key — a client that saw a fileid change
-// under a handle it holds would take the file for a different one. The path
-// is recorded too, as for a handle: a fileid names what a handle would.
+// under a handle it holds would take the file for a different one. Nothing is
+// recorded: a fileid is not a handle, and a table row needs the object's
+// identity, which only a handle's mint has in hand.
 func (s *handleStore) fileID(export uint64, path string) uint64 {
-	id := s.learn(export, path)
+	id := s.idFor(export, path)
 	return 1<<63 | binary.BigEndian.Uint64(id[:8])>>1
 }
 
@@ -373,7 +533,11 @@ const rediscoverInterval = 10 * time.Second
 // so it stalls every other call while it runs; it is bounded by maxHandles
 // and by rediscoverInterval per export. Only a MAC-valid handle reaches it, so
 // a client cannot trigger it with handles it made up.
-func (s *Server) rediscover(e *export, id pathID) (string, bool) {
+//
+// The object id is part of what is looked for: a path whose object is not the
+// one the handle names does not match, so an old handle is not resurrected
+// onto a newer object by a walk either.
+func (s *Server) rediscover(e *export, id handleID) (string, bool) {
 	// Callers must NOT hold fsmu: it is not re-entrant (see fhArg).
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
@@ -388,7 +552,7 @@ func (s *Server) rediscover(e *export, id pathID) (string, bool) {
 	}
 	e.lastWalk = now
 	found := ""
-	if s.handles.learn(e.id, "/") == id {
+	if a, st := s.attrFor(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
 		found = "/"
 	}
 	queue := []string{"/"}
@@ -411,10 +575,14 @@ func (s *Server) rediscover(e *export, id pathID) (string, bool) {
 			if walked++; walked > s.handles.max {
 				return found, found != ""
 			}
-			if s.handles.learn(e.id, full) == id {
+			a, st := s.attrFor(e, full)
+			if st != StatusOK {
+				continue
+			}
+			if s.handles.learn(e.id, full, a.obj) == id {
 				found = full
 			}
-			if fi, err := e.fs.Stat(full); err == nil && fi.Mode()&sIFMT == sIFDIR {
+			if a.ftype == ftypeDir {
 				queue = append(queue, full)
 			}
 		}

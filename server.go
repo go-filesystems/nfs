@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"io/fs"
@@ -65,6 +66,8 @@ type export struct {
 	allow func(c *rpc.Call) (read, write bool)
 	// requireTLS refuses calls that did not arrive over TLS. See [RequireTLS].
 	requireTLS bool
+	// ident is the export's identity, mixed into its id. See [ExportIdentity].
+	ident []byte
 	// lastWalk is when [Server.rediscover] last walked this export. It is
 	// guarded by [Server.fsmu], which every walk holds.
 	lastWalk time.Time
@@ -106,6 +109,22 @@ type ExportOption func(*export)
 // most of what this module is pointed at is a forensic or build artefact,
 // and an accidental write to one is unrecoverable.
 func ReadWrite() ExportOption { return func(e *export) { e.ro = false } }
+
+// ExportIdentity names the filesystem an export publishes, beyond its path:
+// it is mixed into the export id every handle carries, so that an export
+// deleted and created again under the same name, over another filesystem,
+// refuses the handles of the first one (NFS3ERR_STALE, RFC 1813 §2.5) instead
+// of finding in it whatever sits at the same paths.
+//
+// A caller that recreates exports passes a nonce drawn when the export is
+// created and kept for as long as it lives, such as a per-share creation
+// token; the same value must be given again to keep the handles of a
+// restarted server working. It is copied. An export that gives none is
+// identified by its path alone, as before. An empty id is no identity.
+func ExportIdentity(id []byte) ExportOption {
+	c := bytes.Clone(id)
+	return func(e *export) { e.ident = c }
+}
 
 // DefaultMaxFallbackRead is the largest file a READ loads whole, through
 // ReadFile, from a driver that has no OpenFile (64 MiB).
@@ -227,10 +246,10 @@ func (s *Server) Export(path string, fsys filesystem.Filesystem, opts ...ExportO
 	if _, dup := s.byPath[path]; dup {
 		return ErrExportExists
 	}
-	e.id = s.handles.exportID(path)
+	e.id = s.handles.exportID(path, e.ident)
 	if _, dup := s.byID[e.id]; dup {
 		// Two export paths whose keyed 64-bit hashes collide. Not a thing
-		// that happens, and refused rather than aliased if it ever does.
+		// that happens, and refused if it ever does.
 		return ErrExportExists
 	}
 	s.byPath[path] = e
@@ -273,7 +292,7 @@ func (s *Server) SetHandleKey(key []byte) error {
 	s.handles = newHandleStoreWith(key, s.handles.epoch)
 	s.byID = make(map[uint64]*export, len(s.byPath))
 	for _, e := range s.byPath {
-		e.id = s.handles.exportID(e.path)
+		e.id = s.handles.exportID(e.path, e.ident)
 		s.byID[e.id] = e
 	}
 	return nil

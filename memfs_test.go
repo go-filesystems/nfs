@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	filesystem "github.com/go-filesystems/interface"
@@ -32,6 +33,31 @@ type memNode struct {
 	link  string
 	inode uint64
 	mtime int64
+	// gen is the node's generation, drawn lazily the first time its identity is
+	// asked for; see idMemFS.
+	gen uint64
+}
+
+// genCounter hands out the generations of idMemFS nodes: a node created after
+// another was deleted never shares its generation, whatever its inode number.
+var genCounter atomic.Uint64
+
+// idMemFS is a memFS that knows the identity of its objects, the way a driver
+// with an on-disk generation does (see nfs.Identifier). A plain memFS has none,
+// and a Server then keeps a generation of its own per path.
+type idMemFS struct{ *memFS }
+
+func (m idMemFS) Identity(path string) (uint64, uint64, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n, ok := m.nodes[path]
+	if !ok {
+		return 0, 0, false
+	}
+	if n.gen == 0 {
+		n.gen = genCounter.Add(1)
+	}
+	return n.inode, n.gen, true
 }
 
 func newMemFS() *memFS {
@@ -221,6 +247,13 @@ func (m *memFS) Rename(oldPath, newPath string) error {
 	}
 	delete(m.nodes, oldPath)
 	m.nodes[newPath] = n
+	// A directory takes what is under it along, as on a real filesystem.
+	for p, child := range m.nodes {
+		if strings.HasPrefix(p, oldPath+"/") {
+			delete(m.nodes, p)
+			m.nodes[newPath+p[len(oldPath):]] = child
+		}
+	}
 	return nil
 }
 

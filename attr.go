@@ -24,6 +24,9 @@ type fattr struct {
 	// The nanoseconds of each, nfstime3's second field. Zero where the
 	// filesystem keeps whole seconds.
 	atimeNs, mtimeNs, ctimeNs uint32
+	// obj is the identity of the object the attributes describe; it is not on
+	// the wire but in the file handle (see identity.go).
+	obj objID
 }
 
 // ftypeOf maps the POSIX type bits of a driver's mode to an ftype3.
@@ -123,17 +126,23 @@ func (s *Server) attrFromStat(e *export, path string, st filesystem.Stat) (fattr
 	// Timestamps. A driver with filesystem.TimesReader gives its own; a Stat
 	// with the older TimeStat probe gives one mtime; otherwise every file
 	// carries the server's start time, which is visibly wrong in `ls -l`.
-	tr, hasTimes := e.fs.(filesystem.TimesReader)
-	if hasTimes {
-		if ft, err := tr.Times(path); err == nil {
+	var ft filesystem.FileTimes
+	haveFT := false
+	if tr, hasTimes := e.fs.(filesystem.TimesReader); hasTimes {
+		if t, err := tr.Times(path); err == nil {
+			ft, haveFT = t, true
 			a.setTimes(ft, s.start)
-			return a, StatusOK
 		}
 	}
-	if t, ok := st.(TimeStat); ok {
-		m := uint32(t.ModTime())
-		a.atime, a.mtime, a.ctime = m, m, m
+	if !haveFT {
+		if t, ok := st.(TimeStat); ok {
+			m := uint32(t.ModTime())
+			a.atime, a.mtime, a.ctime = m, m, m
+		}
 	}
+	// The identity of the object, from the Stat and Times just read: it is what
+	// a handle carries and what attrOf compares.
+	a.obj = s.objectOf(e, path, st.Inode(), ft, haveFT)
 	return a, StatusOK
 }
 

@@ -99,6 +99,14 @@
 // keeps its clients' handles working by giving each Server the same key with
 // [Server.SetHandleKey] ([NewHandleKey] draws one) and the same export paths.
 //
+// A handle also carries the identity of the object it names, and a handle whose
+// object is gone is answered NFS3ERR_STALE (RFC 1813 §2.5), whatever now sits at
+// the same path. A driver supplies the identity by implementing [Identifier]
+// (or by reporting an inode with a birth time); otherwise the Server keeps a
+// generation of its own per path, which a new Server does not share, so its
+// clients look their files up again after a rebuild. [ExportIdentity] tells two
+// exports of the same name apart.
+//
 // # RPC-with-TLS and who the caller is
 //
 // [Server.SetTLS] answers the AUTH_TLS probe of RFC 9289 and upgrades the

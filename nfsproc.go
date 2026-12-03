@@ -90,44 +90,51 @@ func (s *Server) nfsProgram() *rpc.Program {
 // garbage reports an argument that did not decode, which is an RPC-level
 // failure; st reports a handle that decoded but does not name anything,
 // which is an ordinary NFS error inside a successful RPC.
-func (s *Server) fhArg(c *rpc.Call) (e *export, path string, st Status, garbage bool) {
+//
+// obj is the object the handle names. The path is only where that object is
+// expected to be: ⛔ a procedure must reach the path through [Server.attrOf]
+// with obj, under fsmu, before it reads or changes anything there, and the
+// stale-handle tests walk every procedure to hold it to that.
+func (s *Server) fhArg(c *rpc.Call) (e *export, path string, obj objID, st Status, garbage bool) {
 	h, err := c.Args.Opaque()
 	if err != nil {
-		return nil, "", StatusOK, true
+		return nil, "", objID{}, StatusOK, true
 	}
-	k, stale, ok := s.handles.Resolve(h)
+	k, obj, stale, ok := s.handles.Resolve(h)
 	if !ok && !stale {
-		return nil, "", StatusBadHandle, false
+		return nil, "", objID{}, StatusBadHandle, false
 	}
 	e = s.exportByID(k.export)
 	if e == nil {
 		// The handle authenticated but names no export this server has:
 		// one removed from the configuration, under a shared key. Stale is
 		// what a client can act on.
-		return nil, "", StatusStale, false
+		return nil, "", objID{}, StatusStale, false
 	}
 	// ⛔ The read gate is HERE, at the one point where a handle becomes an
 	// export, so that no procedure can be added later that forgets it.
 	// RequireTLS is judged here too, for the same reason. It comes before
 	// rediscover, so a caller the export refuses cannot make it walk.
 	if r, _ := e.permits(c); !r {
-		return nil, "", StatusAccess, false
+		return nil, "", objID{}, StatusAccess, false
 	}
 	if stale {
-		path, found := s.rediscover(e, handleID(h))
+		path, found := s.rediscover(e, idOf(h))
 		if !found {
-			return nil, "", StatusStale, false
+			return nil, "", objID{}, StatusStale, false
 		}
 		k.path = path
 	}
-	return e, k.path, StatusOK, false
+	return e, k.path, obj, StatusOK, false
 }
 
 // dirOpArg decodes a diropargs3 (directory handle plus one component).
-func (s *Server) dirOpArg(c *rpc.Call) (e *export, dir, full string, st Status, garbage bool) {
-	e, dir, fhSt, garbage := s.fhArg(c)
+// dirObj is the identity the directory handle carries, to be checked like
+// fhArg's obj.
+func (s *Server) dirOpArg(c *rpc.Call) (e *export, dir string, dirObj objID, full string, st Status, garbage bool) {
+	e, dir, dirObj, fhSt, garbage := s.fhArg(c)
 	if garbage {
-		return nil, "", "", StatusOK, true
+		return nil, "", objID{}, "", StatusOK, true
 	}
 	// The name is decoded even when the handle was rejected. NFSv3 arguments
 	// are positional with no length framing, so returning early here would
@@ -136,21 +143,21 @@ func (s *Server) dirOpArg(c *rpc.Call) (e *export, dir, full string, st Status, 
 	// GARBAGE_ARGS instead of the NFS3ERR_STALE that tells it to re-LOOKUP.
 	name, err := c.Args.String()
 	if err != nil {
-		return nil, "", "", StatusOK, true
+		return nil, "", objID{}, "", StatusOK, true
 	}
 	if fhSt != StatusOK {
-		return nil, "", "", fhSt, false
+		return nil, "", objID{}, "", fhSt, false
 	}
 	full, st = joinName(dir, name)
 	if st != StatusOK {
-		return nil, "", "", st, false
+		return nil, "", objID{}, "", st, false
 	}
-	return e, dir, full, StatusOK, false
+	return e, dir, dirObj, full, StatusOK, false
 }
 
 // GETATTR (RFC 1813 §3.1).
 func (s *Server) procGetAttr(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -159,7 +166,7 @@ func (s *Server) procGetAttr(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, st := s.attrFor(e, path)
+	a, st := s.attrOf(e, path, obj)
 	s.fsmu.Unlock()
 	c.Res.Uint32(uint32(st))
 	if st == StatusOK {
@@ -170,7 +177,7 @@ func (s *Server) procGetAttr(c *rpc.Call) rpc.Status {
 
 // LOOKUP (RFC 1813 §3.3).
 func (s *Server) procLookup(c *rpc.Call) rpc.Status {
-	e, dir, full, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, full, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -180,15 +187,24 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	objAttr, objSt := s.attrFor(e, full)
-	dirAttr, dirSt := s.attrFor(e, dir)
+	dirAttr, dirSt := s.attrOf(e, dir, dirObj)
+	var objAttr fattr
+	objSt := dirSt
+	if dirSt != StatusStale {
+		objAttr, objSt = s.attrFor(e, full)
+	}
 	s.fsmu.Unlock()
+	if dirSt == StatusStale {
+		c.Res.Uint32(uint32(StatusStale))
+		c.Res.Bool(false)
+		return rpc.StatusSuccess
+	}
 	if objSt != StatusOK {
 		c.Res.Uint32(uint32(objSt))
 		encodePostOp(c.Res, dirAttr, dirSt)
 		return rpc.StatusSuccess
 	}
-	h := s.handles.Handle(e.id, full)
+	h := s.handles.Handle(e.id, full, objAttr.obj)
 	c.Res.Uint32(uint32(StatusOK))
 	c.Res.Opaque(h)
 	encodePostOp(c.Res, objAttr, objSt)
@@ -204,7 +220,7 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 // it would otherwise attempt and have refused; answering it honestly is what
 // keeps `cp` from failing halfway rather than up front.
 func (s *Server) procAccess(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -218,7 +234,7 @@ func (s *Server) procAccess(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, st := s.attrFor(e, path)
+	a, st := s.attrOf(e, path, obj)
 	s.fsmu.Unlock()
 	if st != StatusOK {
 		c.Res.Uint32(uint32(st))
@@ -237,7 +253,7 @@ func (s *Server) procAccess(c *rpc.Call) rpc.Status {
 
 // READLINK (RFC 1813 §3.5).
 func (s *Server) procReadlink(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -247,7 +263,13 @@ func (s *Server) procReadlink(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
+	if aSt == StatusStale {
+		s.fsmu.Unlock()
+		c.Res.Uint32(uint32(StatusStale))
+		c.Res.Bool(false)
+		return rpc.StatusSuccess
+	}
 	target, err := e.fs.ReadLink(path)
 	s.fsmu.Unlock()
 	if err != nil {
@@ -268,7 +290,7 @@ func (s *Server) procReadlink(c *rpc.Call) rpc.Status {
 
 // READ (RFC 1813 §3.6).
 func (s *Server) procRead(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -304,7 +326,7 @@ func (s *Server) procRead(c *rpc.Call) rpc.Status {
 	} else {
 		s.fsmu.Lock()
 	}
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
 	if aSt != StatusOK {
 		st = aSt
 	} else if a.ftype == ftypeDir {
@@ -472,44 +494,52 @@ func cookieVerf(names []string) uint64 {
 
 // readdirCommon decodes the arguments shared by READDIR and READDIRPLUS and
 // produces the entry list to resume from.
-func (s *Server) readdirCommon(c *rpc.Call) (e *export, path string, names []string, start int, st Status, garbage bool) {
-	e, path, st, garbage = s.fhArg(c)
+//
+// Its directory attributes are checked against the handle's identity before
+// the listing, under fsmu: a stale directory is NFS3ERR_STALE, and the
+// attributes it returns are then the ones to reply with.
+func (s *Server) readdirCommon(c *rpc.Call) (e *export, path string, names []string, start int, dirAttr fattr, st Status, garbage bool) {
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
-		return nil, "", nil, 0, StatusOK, true
+		return nil, "", nil, 0, fattr{}, StatusOK, true
 	}
 	cookie, err := c.Args.Uint64()
 	if err != nil {
-		return nil, "", nil, 0, StatusOK, true
+		return nil, "", nil, 0, fattr{}, StatusOK, true
 	}
 	verfBytes, err := c.Args.Fixed(8)
 	if err != nil {
-		return nil, "", nil, 0, StatusOK, true
+		return nil, "", nil, 0, fattr{}, StatusOK, true
 	}
 	// fsmu is taken only now, AFTER fhArg: fhArg may call rediscover, which
 	// takes fsmu itself, and the lock is not re-entrant. Every non-garbage
 	// return below leaves fsmu held for the caller to release.
 	s.fsmu.Lock()
 	if st != StatusOK {
-		return e, path, nil, 0, st, false
+		return e, path, nil, 0, fattr{}, st, false
+	}
+	dirAttr, st = s.attrOf(e, path, obj)
+	if st != StatusOK {
+		return e, path, nil, 0, fattr{}, st, false
 	}
 	names, st = s.listDir(e, path)
 	if st != StatusOK {
-		return e, path, nil, 0, st, false
+		return e, path, nil, 0, fattr{}, st, false
 	}
 	// Entries 0 and 1 are the synthetic "." and ".."; cookies are
 	// one-based so that cookie 0 unambiguously means "from the start".
 	total := len(names) + 2
 	if cookie > uint64(total) {
-		return e, path, nil, 0, StatusBadCookie, false
+		return e, path, nil, 0, dirAttr, StatusBadCookie, false
 	}
 	if cookie != 0 {
 		var want [8]byte
 		binary.BigEndian.PutUint64(want[:], cookieVerf(names))
 		if string(verfBytes) != string(want[:]) {
-			return e, path, nil, 0, StatusBadCookie, false
+			return e, path, nil, 0, dirAttr, StatusBadCookie, false
 		}
 	}
-	return e, path, names, int(cookie), StatusOK, false
+	return e, path, names, int(cookie), dirAttr, StatusOK, false
 }
 
 // entryName maps a listing index to its name; 0 and 1 are the synthetic pair.
@@ -539,7 +569,7 @@ func entryPath(dir string, names []string, i int) string {
 
 // READDIR (RFC 1813 §3.16).
 func (s *Server) procReaddir(c *rpc.Call) rpc.Status {
-	e, path, names, start, st, garbage := s.readdirCommon(c)
+	e, path, names, start, dirAttr, st, garbage := s.readdirCommon(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -548,11 +578,7 @@ func (s *Server) procReaddir(c *rpc.Call) rpc.Status {
 		s.fsmu.Unlock()
 		return rpc.StatusGarbageArgs
 	}
-	var dirAttr fattr
 	dirSt := st
-	if st == StatusOK {
-		dirAttr, dirSt = s.attrFor(e, path)
-	}
 	type item struct {
 		fileid uint64
 		name   string
@@ -613,7 +639,7 @@ func (s *Server) procReaddir(c *rpc.Call) rpc.Status {
 // to every entry, which is what turns `ls -l` from one round trip per file
 // into one for the whole directory.
 func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
-	e, path, names, start, st, garbage := s.readdirCommon(c)
+	e, path, names, start, dirAttr, st, garbage := s.readdirCommon(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -628,11 +654,7 @@ func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
 		return rpc.StatusGarbageArgs
 	}
 	_ = dircount
-	var dirAttr fattr
 	dirSt := st
-	if st == StatusOK {
-		dirAttr, dirSt = s.attrFor(e, path)
-	}
 	type item struct {
 		name   string
 		cookie uint64
@@ -663,7 +685,7 @@ func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
 			a, aSt := s.attrFor(e, full)
 			var fh []byte
 			if aSt == StatusOK {
-				fh = s.handles.Handle(e.id, full)
+				fh = s.handles.Handle(e.id, full, a.obj)
 			}
 			items = append(items, item{
 				name: name, cookie: uint64(i + 1),
@@ -708,7 +730,7 @@ func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
 
 // FSSTAT (RFC 1813 §3.18).
 func (s *Server) procFsstat(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -718,8 +740,13 @@ func (s *Server) procFsstat(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
 	s.fsmu.Unlock()
+	if aSt == StatusStale {
+		c.Res.Uint32(uint32(aSt))
+		c.Res.Bool(false)
+		return rpc.StatusSuccess
+	}
 	c.Res.Uint32(uint32(StatusOK))
 	encodePostOp(c.Res, a, aSt)
 	// tbytes / fbytes / abytes. Zero means "unknown" here — see
@@ -743,7 +770,7 @@ func (s *Server) procFsstat(c *rpc.Call) rpc.Status {
 
 // FSINFO (RFC 1813 §3.19).
 func (s *Server) procFsinfo(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -753,8 +780,13 @@ func (s *Server) procFsinfo(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
 	s.fsmu.Unlock()
+	if aSt == StatusStale {
+		c.Res.Uint32(uint32(aSt))
+		c.Res.Bool(false)
+		return rpc.StatusSuccess
+	}
 	c.Res.Uint32(uint32(StatusOK))
 	encodePostOp(c.Res, a, aSt)
 	c.Res.Uint32(readMax)  // rtmax
@@ -780,7 +812,7 @@ func (s *Server) procFsinfo(c *rpc.Call) rpc.Status {
 
 // PATHCONF (RFC 1813 §3.20).
 func (s *Server) procPathconf(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -790,8 +822,13 @@ func (s *Server) procPathconf(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
 	s.fsmu.Unlock()
+	if aSt == StatusStale {
+		c.Res.Uint32(uint32(aSt))
+		c.Res.Bool(false)
+		return rpc.StatusSuccess
+	}
 	c.Res.Uint32(uint32(StatusOK))
 	encodePostOp(c.Res, a, aSt)
 	linkmax := uint32(1)

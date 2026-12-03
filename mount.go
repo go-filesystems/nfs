@@ -60,7 +60,16 @@ func (s *Server) procMnt(c *rpc.Call) rpc.Status {
 			return rpc.StatusSuccess
 		}
 	}
-	h := s.handles.Handle(e.id, "/")
+	// The root's handle carries the root's identity, so it is read under the
+	// filesystem lock like every other.
+	s.fsmu.Lock()
+	root, rootSt := s.attrFor(e, "/")
+	s.fsmu.Unlock()
+	if rootSt != StatusOK {
+		c.Res.Uint32(mountErrIO)
+		return rpc.StatusSuccess
+	}
+	h := s.handles.Handle(e.id, "/", root.obj)
 	c.Res.Uint32(mountOK)
 	c.Res.Opaque(h)
 	// The auth flavours the client may use.

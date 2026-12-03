@@ -3,6 +3,7 @@ package nfs
 import (
 	"bytes"
 	"crypto/tls"
+	"encoding/binary"
 	"errors"
 	"io"
 	"io/fs"
@@ -117,21 +118,26 @@ func TestHandleStoreRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newHandleStore: %v", err)
 	}
-	h1 := s.Handle(1, "/a")
+	obj := mkObjID(5, 1)
+	h1 := s.Handle(1, "/a", obj)
 	if len(h1) != handleSize {
 		t.Fatalf("handle length = %d, want %d", len(h1), handleSize)
 	}
-	h2 := s.Handle(1, "/a")
+	h2 := s.Handle(1, "/a", obj)
 	if string(h1) != string(h2) {
-		t.Fatal("the same path minted two different handles")
+		t.Fatal("the same object minted two different handles")
 	}
-	h3 := s.Handle(2, "/a")
+	h3 := s.Handle(2, "/a", obj)
 	if string(h1) == string(h3) {
 		t.Fatal("the same path in two exports minted the same handle")
 	}
-	k, stale, ok := s.Resolve(h1)
-	if !ok || stale || k.export != 1 || k.path != "/a" {
-		t.Fatalf("Resolve = (%+v, stale=%v, ok=%v)", k, stale, ok)
+	h4 := s.Handle(1, "/a", mkObjID(5, 2))
+	if string(h1) == string(h4) {
+		t.Fatal("two objects at one path minted the same handle")
+	}
+	k, got, stale, ok := s.Resolve(h1)
+	if !ok || stale || k.export != 1 || k.path != "/a" || got != obj {
+		t.Fatalf("Resolve = (%+v, %v, stale=%v, ok=%v)", k, got, stale, ok)
 	}
 
 	// A handle must not disclose the path it names.
@@ -151,33 +157,52 @@ func indexOf(hay, needle []byte) int {
 
 func TestHandleStoreRejects(t *testing.T) {
 	s, _ := newHandleStore()
-	good := s.Handle(1, "/a")
+	obj := mkObjID(5, 1)
+	good := s.Handle(1, "/a", obj)
 
 	t.Run("wrong length", func(t *testing.T) {
-		if _, _, ok := s.Resolve(good[:handleSize-1]); ok {
+		if _, _, _, ok := s.Resolve(good[:handleSize-1]); ok {
 			t.Fatal("a short handle resolved")
 		}
 	})
 	t.Run("wrong magic", func(t *testing.T) {
 		bad := append([]byte(nil), good...)
 		bad[0] ^= 0xff
-		if _, _, ok := s.Resolve(bad); ok {
-			t.Fatal("a handle with a wrong magic resolved")
+		if _, _, stale, ok := s.Resolve(bad); ok || stale {
+			t.Fatalf("a handle with a wrong magic: stale=%v ok=%v, want BADHANDLE", stale, ok)
 		}
 	})
-	t.Run("forged", func(t *testing.T) {
-		// Flip a path-id bit and keep the rest: this is the attack the MAC
-		// exists to stop — reaching a path nobody looked up.
+	t.Run("previous layout is stale", func(t *testing.T) {
+		// Minted by this program before an upgrade: well-formed, so the client
+		// is told to look the file up again rather than that its handle is
+		// malformed.
+		old := append([]byte(nil), good...)
+		binary.BigEndian.PutUint32(old[0:4], handleMagicV4)
+		k, _, stale, ok := s.Resolve(old)
+		if ok || !stale || k.export != 0 {
+			t.Fatalf("previous-layout handle = (%+v, stale=%v, ok=%v), want stale with no export", k, stale, ok)
+		}
+	})
+	t.Run("forged path id", func(t *testing.T) {
+		// Flip a path-id bit and keep the rest: the MAC is what stops a client
+		// naming a path nobody looked up.
 		bad := append([]byte(nil), good...)
-		bad[27] ^= 0x01
-		if _, _, ok := s.Resolve(bad); ok {
+		bad[offPath+3] ^= 0x01
+		if _, _, _, ok := s.Resolve(bad); ok {
 			t.Fatal("a forged handle resolved")
+		}
+	})
+	t.Run("forged object id", func(t *testing.T) {
+		bad := append([]byte(nil), good...)
+		bad[offObj+15] ^= 0x01
+		if _, _, _, ok := s.Resolve(bad); ok {
+			t.Fatal("a handle with an edited object id resolved")
 		}
 	})
 	t.Run("another key", func(t *testing.T) {
 		other, _ := newHandleStore()
-		h := other.Handle(1, "/a")
-		if _, stale, ok := s.Resolve(h); ok || stale {
+		h := other.Handle(1, "/a", obj)
+		if _, _, stale, ok := s.Resolve(h); ok || stale {
 			t.Fatalf("a handle under another key: stale=%v ok=%v, want BADHANDLE", stale, ok)
 		}
 	})
@@ -185,8 +210,8 @@ func TestHandleStoreRejects(t *testing.T) {
 		// Authentic but unknown: stale, with the export named so the server
 		// can look for the path.
 		twin := newHandleStoreWith(s.key, 0)
-		h := twin.Handle(7, "/elsewhere")
-		k, stale, ok := s.Resolve(h)
+		h := twin.Handle(7, "/elsewhere", obj)
+		k, _, stale, ok := s.Resolve(h)
 		if ok || !stale || k.export != 7 {
 			t.Fatalf("an unknown authentic handle = (%+v, stale=%v, ok=%v)", k, stale, ok)
 		}
@@ -196,27 +221,28 @@ func TestHandleStoreRejects(t *testing.T) {
 func TestHandleStoreFull(t *testing.T) {
 	s, _ := newHandleStore()
 	s.max = 2
-	s.Handle(1, "/a")
-	s.Handle(1, "/b")
+	obj := mkObjID(5, 1)
+	s.Handle(1, "/a", obj)
+	s.Handle(1, "/b", obj)
 	// Touch /a so /b is the least recently used, then overflow with /c.
-	ha := s.Handle(1, "/a")
-	hc := s.Handle(1, "/c")
+	ha := s.Handle(1, "/a", obj)
+	hc := s.Handle(1, "/c", obj)
 	if n := len(s.byPath); n != 2 || len(s.byID) != 2 || s.lru.Len() != 2 {
 		t.Fatalf("table size = %d/%d/%d, want 2", n, len(s.byID), s.lru.Len())
 	}
-	if _, _, ok := s.Resolve(ha); !ok {
+	if _, _, _, ok := s.Resolve(ha); !ok {
 		t.Fatal("recently used /a was evicted")
 	}
-	if _, _, ok := s.Resolve(hc); !ok {
+	if _, _, _, ok := s.Resolve(hc); !ok {
 		t.Fatal("new /c does not resolve")
 	}
-	hb := newHandleStoreWith(s.key, 0).Handle(1, "/b")
-	if _, stale, ok := s.Resolve(hb); ok || !stale {
+	hb := newHandleStoreWith(s.key, 0).Handle(1, "/b", obj)
+	if _, _, stale, ok := s.Resolve(hb); ok || !stale {
 		t.Fatalf("evicted /b: stale=%v ok=%v, want stale (recoverable by rediscover)", stale, ok)
 	}
 	// Handing /b out again re-learns it (evicting the new LRU) with the
 	// same id: an evicted handle is unknown, never different.
-	if h2 := s.Handle(1, "/b"); !bytes.Equal(h2, hb) {
+	if h2 := s.Handle(1, "/b", obj); !bytes.Equal(h2, hb) {
 		t.Fatal("re-learned /b differs")
 	}
 	s.fileID(1, "/d")
@@ -227,11 +253,12 @@ func TestHandleStoreFull(t *testing.T) {
 
 func TestHandleStoreLookupAndDuplicates(t *testing.T) {
 	s, _ := newHandleStore()
-	if _, ok := s.lookupID(pathID{1}); ok {
+	if _, ok := s.lookupID(handleID{1}); ok {
 		t.Fatal("lookupID found an id nobody learned")
 	}
-	id := s.learn(1, "/a")
-	if id2 := s.learn(1, "/a"); id2 != id || len(s.byPath) != 1 || len(s.byID) != 1 || s.lru.Len() != 1 {
+	obj := mkObjID(5, 1)
+	id := s.learn(1, "/a", obj)
+	if id2 := s.learn(1, "/a", obj); id2 != id || len(s.byPath) != 1 || len(s.byID) != 1 || s.lru.Len() != 1 {
 		t.Fatalf("relearning a path grew the table: %d/%d/%d", len(s.byPath), len(s.byID), s.lru.Len())
 	}
 	if k, ok := s.lookupID(id); !ok || k.path != "/a" || k.export != 1 {
@@ -239,11 +266,11 @@ func TestHandleStoreLookupAndDuplicates(t *testing.T) {
 	}
 	// A MAC-valid handle carrying a known id under another export is stale,
 	// not a hit: the id alone does not name the entry.
-	h := s.Handle(1, "/a")
+	h := s.Handle(1, "/a", obj)
 	forged := bytes.Clone(h)
-	forged[11] = 2 // export 2
-	copy(forged[28:], s.mac(forged[0:28]))
-	if _, stale, ok := s.Resolve(forged); ok || !stale {
+	forged[offPath-1] = 2 // export 2
+	copy(forged[offMAC:], s.mac(forged[0:offMAC]))
+	if _, _, stale, ok := s.Resolve(forged); ok || !stale {
 		t.Fatalf("known id under the wrong export: stale=%v ok=%v", stale, ok)
 	}
 }
@@ -430,7 +457,7 @@ func TestAttrSyntheticFileIDOverflow(t *testing.T) {
 		t.Fatalf("Export: %v", err)
 	}
 	s.handles.max = 1
-	s.handles.Handle(s.byPath["/"].id, "/other")
+	s.handles.Handle(s.byPath["/"].id, "/other", mkObjID(1, 1))
 	a, st := s.attrFor(s.byPath["/"], "/f")
 	if st != StatusOK || a.fileid>>63 != 1 {
 		t.Fatalf("attrFor with a full handle table = %v fileid %x, want OK, synthetic", st, a.fileid)
@@ -530,8 +557,21 @@ func newTestServer(t *testing.T) (*Server, []byte) {
 	if err := s.Export("/", nopFS{}); err != nil {
 		t.Fatalf("Export: %v", err)
 	}
-	h := s.handles.Handle(s.byPath["/"].id, "/")
-	return s, h
+	return s, handleFor(t, s, "/")
+}
+
+// handleFor mints the handle of whatever sits at path of the root export, the
+// way a LOOKUP would: from the object's identity as the driver reports it now.
+func handleFor(t *testing.T, s *Server, path string) []byte {
+	t.Helper()
+	e := s.byPath["/"]
+	s.fsmu.Lock()
+	a, st := s.attrFor(e, path)
+	s.fsmu.Unlock()
+	if st != StatusOK {
+		t.Fatalf("attrFor(%q) = %v", path, st)
+	}
+	return s.handles.Handle(e.id, path, a.obj)
 }
 
 // TestStaleHandleAfterRestart: an authentic handle for a path that no longer
@@ -541,7 +581,7 @@ func newTestServer(t *testing.T) (*Server, []byte) {
 func TestStaleHandleAfterRestart(t *testing.T) {
 	s, _ := newTestServer(t)
 	twin := newHandleStoreWith(s.handles.key, 0)
-	gone := twin.Handle(s.byPath["/"].id, "/gone")
+	gone := twin.Handle(s.byPath["/"].id, "/gone", mkObjID(9, 9))
 	st, d := invoke(s.procGetAttr, fhArgs(gone))
 	if st != rpc.StatusSuccess {
 		t.Fatalf("GETATTR: rpc status %v", st)
@@ -586,7 +626,7 @@ func TestHandleTableFullEvictsAndRediscovers(t *testing.T) {
 			t.Fatalf("Export: %v", err)
 		}
 		s.handles.max = 1
-		s.handles.learn(s.byPath["/"].id, "/other")
+		s.handles.learn(s.byPath["/"].id, "/other", mkObjID(1, 1))
 		e := xdr.NewEncoder(nil)
 		e.String("/")
 		_, d := invoke(s.procMnt, e.Bytes())
@@ -621,8 +661,8 @@ func TestHandleTableFullEvictsAndRediscovers(t *testing.T) {
 		root := s.byPath["/"]
 		// Evict the root handle's entry by filling the (size 1) table.
 		s.handles.max = 1
-		s.handles.learn(root.id, "/elsewhere")
-		if _, stale, ok := s.handles.Resolve(h); ok || !stale {
+		s.handles.learn(root.id, "/elsewhere", mkObjID(1, 1))
+		if _, _, stale, ok := s.handles.Resolve(h); ok || !stale {
 			t.Fatalf("root handle after eviction: stale=%v ok=%v", stale, ok)
 		}
 		_, d := invoke(s.procGetAttr, fhArgs(h))
