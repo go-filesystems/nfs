@@ -28,10 +28,11 @@ type serverProc struct {
 	addr string
 }
 
-func startServerProc(t *testing.T, dir, keyFile string, synced bool) *serverProc {
+func startServerProc(t *testing.T, dir, keyFile string, synced bool, extraEnv ...string) *serverProc {
 	t.Helper()
 	cmd := exec.Command(os.Args[0])
 	cmd.Env = append(os.Environ(), envServerDir+"="+dir, envServerKeyFile+"="+keyFile)
+	cmd.Env = append(cmd.Env, extraEnv...)
 	if synced {
 		cmd.Env = append(cmd.Env, envServerSynced+"=1")
 	}

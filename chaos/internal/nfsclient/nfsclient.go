@@ -112,6 +112,9 @@ func (r *reader) fixed(n int) []byte {
 type Conn struct {
 	c       net.Conn
 	Timeout time.Duration
+	// midRecord is set when the last ReadRecord failed after consuming part of
+	// a record, so the stream is no longer on a record boundary.
+	midRecord bool
 }
 
 // Dial connects to addr.
@@ -190,13 +193,29 @@ func (c *Conn) ReadRecord() ([]byte, error) {
 		final bool
 		err   error
 	)
+	cr := &countReader{r: c.c}
 	for !final && err == nil {
-		out, final, err = readFragment(c.c, out)
+		out, final, err = readFragment(cr, out)
 	}
 	if err != nil {
+		// Bytes of a record were consumed and the rest is still owed: the
+		// stream no longer sits on a record boundary.
+		c.midRecord = cr.n > 0
 		return nil, err
 	}
 	return out, nil
+}
+
+// countReader counts the bytes read through it.
+type countReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
 }
 
 // readFragment appends one fragment to out and reports whether it was the last.
@@ -208,7 +227,7 @@ func readFragment(r io.Reader, out []byte) ([]byte, bool, error) {
 		v = 0 // no fragment: read nothing more, report the error
 	}
 	n := int(v &^ 0x8000_0000)
-	if len(out)+n > MaxRecord {
+	if n > MaxRecord-len(out) { // not len(out)+n: that can overflow a 32-bit int
 		return nil, false, errors.New("nfsclient: reply too large")
 	}
 	off := len(out)
@@ -313,8 +332,10 @@ func (cl *Client) DoXID(xid, prog, vers, proc uint32, args []byte) ([]byte, int,
 		}
 		last = err
 		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
-			// keep the connection: the reply may just be late; resend anyway
+		if errors.As(err, &ne) && ne.Timeout() && !cl.conn.midRecord {
+			// keep the connection: the reply may just be late; resend anyway.
+			// A timeout in the middle of a record leaves the stream misaligned,
+			// so that one drops the connection (below).
 			continue
 		}
 		cl.Reset()

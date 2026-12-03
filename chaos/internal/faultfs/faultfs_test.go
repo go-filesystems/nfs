@@ -154,9 +154,6 @@ func TestWriteFileFaultAndShort(t *testing.T) {
 		if op == OpWriteFile && n == 1 {
 			return Action{Err: ErrIO, Short: 2}
 		}
-		if op == OpWriteFile && n == 2 {
-			return Action{Err: ErrIO, Short: -1}
-		}
 		return Action{Short: -1}
 	})
 	if err := f.WriteFile("/p", []byte("hello"), 0o644); !errors.Is(err, ErrIO) {
@@ -165,6 +162,7 @@ func TestWriteFileFaultAndShort(t *testing.T) {
 	if got := content(t, dir, "p"); got != "he" {
 		t.Fatalf("short WriteFile left %q", got)
 	}
+	f.Set(Nth(OpWriteFile, 1, ErrIO))
 	if err := f.WriteFile("/q", []byte("hello"), 0o644); !errors.Is(err, ErrIO) {
 		t.Fatal(err)
 	}
@@ -178,6 +176,48 @@ func TestWriteFileFaultAndShort(t *testing.T) {
 	_ = f.WriteFile("/r", []byte("abc"), 0o644)
 	if _, err := os.Stat(filepath.Join(dir, "r")); err == nil {
 		t.Fatal("Short beyond the data must not write")
+	}
+}
+
+// WriteFile and WriteAt agree: Short 0 writes nothing and leaves the file as
+// it was (WriteFile used to empty it).
+func TestShortZeroLeavesTheFileAsItWas(t *testing.T) {
+	f, dir := newFS(t, nil)
+	w := open(t, f, "/z")
+	f.Set(func(Op, int, int) Action { return Action{Err: ErrIO, Short: 0} })
+	if n, err := w.WriteAt([]byte("XY"), 0); n != 0 || !errors.Is(err, ErrIO) {
+		t.Fatalf("WriteAt: %d, %v", n, err)
+	}
+	if err := f.WriteFile("/z", []byte("XY"), 0o644); !errors.Is(err, ErrIO) {
+		t.Fatal(err)
+	}
+	if got := content(t, dir, "z"); got != "0123456789" {
+		t.Fatalf("Short 0 changed the file: %q", got)
+	}
+}
+
+// Set restarts the per-(op, path) numbering; Count and Fired are totals.
+func TestSetRestartsNumberingAndNumberingIsPerPath(t *testing.T) {
+	f, _ := newFS(t, nil)
+	for _, p := range []string{"/a", "/b"} {
+		if err := f.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.Set(Nth(OpWriteFile, 2, ErrIO))
+	// Interleaved: the 1st call on /a and the 1st on /b pass whatever the order.
+	if f.WriteFile("/a", []byte("1"), 0o644) != nil || f.WriteFile("/b", []byte("1"), 0o644) != nil {
+		t.Fatal("first call on a path must pass")
+	}
+	if err := f.WriteFile("/b", []byte("2"), 0o644); !errors.Is(err, ErrIO) {
+		t.Fatalf("2nd call on /b: %v", err)
+	}
+	f.Set(Nth(OpWriteFile, 1, ErrIO)) // numbering restarts
+	if err := f.WriteFile("/a", []byte("3"), 0o644); !errors.Is(err, ErrIO) {
+		t.Fatalf("1st call after Set: %v", err)
+	}
+	if f.Count(OpWriteFile) != 6 || f.Fired() != 2 {
+		t.Fatalf("totals: count %d fired %d", f.Count(OpWriteFile), f.Fired())
 	}
 }
 
@@ -259,7 +299,7 @@ func TestPathOpsCountAndFail(t *testing.T) {
 				t.Fatal(err)
 			}
 			base := f.Count(op)
-			f.Set(Nth(op, base+1, ErrIO))
+			f.Set(Nth(op, 1, ErrIO)) // Set restarts the numbering
 			if err := run(f); !errors.Is(err, ErrIO) {
 				t.Fatalf("faulted %s returned %v", op, err)
 			}

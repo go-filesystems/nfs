@@ -40,15 +40,26 @@ var (
 type Action struct {
 	// Err, when non-nil, fails the operation.
 	Err error
-	// Short, for OpWriteAt with Err set: write this many leading bytes first
-	// (the file is changed, then the error is returned). Negative = none.
+	// Short, for OpWriteAt and OpWriteFile with Err set: write this many
+	// leading bytes first (the file is changed, then the error is returned).
+	// Zero or negative writes nothing and leaves the file as it was, for both.
 	Short int
 	// Delay is slept before the operation.
 	Delay time.Duration
 }
 
-// Decide chooses the Action for the n-th (1-based, per Op) call of op.
+// Decide chooses the Action for the n-th call of op ON ONE PATH (1-based,
+// counted per (op, path) since the last [FS.Set]). Counting per path keeps a
+// decision independent of how calls on other files interleave, so a seed that
+// derives decisions from (op, n) replays under concurrent writers on different
+// files. A volume-wide Sync has the path "". Calls on the SAME path from
+// several goroutines still number in arrival order.
 type Decide func(op Op, n int, size int) Action
+
+type opPath struct {
+	op   Op
+	path string
+}
 
 // FS is the faulting filesystem.
 type FS struct {
@@ -56,24 +67,28 @@ type FS struct {
 
 	mu     sync.Mutex
 	decide Decide
-	counts map[Op]*atomic.Int64
+	counts map[Op]*atomic.Int64 // total executions per op, never reset (see Count)
+	nth    map[opPath]int       // decision counters, reset by Set
 	fired  atomic.Int64
 }
 
 // New wraps inner. decide may be nil (no faults) and replaced later with Set.
 func New(inner *osfs.FS, decide Decide) *FS {
-	f := &FS{FS: inner, counts: map[Op]*atomic.Int64{}}
+	f := &FS{FS: inner, counts: map[Op]*atomic.Int64{}, nth: map[opPath]int{}}
 	f.Set(decide)
 	return f
 }
 
-// Set replaces the decision function.
+// Set replaces the decision function and restarts the per-(op, path) numbering,
+// so "the 3rd Sync" counts from the call after Set. [FS.Count] and
+// [FS.Fired] are totals and are not reset.
 func (f *FS) Set(d Decide) {
 	if d == nil {
 		d = passThrough
 	}
 	f.mu.Lock()
 	f.decide = d
+	clear(f.nth)
 	f.mu.Unlock()
 }
 
@@ -94,11 +109,14 @@ func (f *FS) counter(op Op) *atomic.Int64 {
 	return c
 }
 
-func (f *FS) act(op Op, size int) Action {
+func (f *FS) act(op Op, path string, size int) Action {
+	f.counter(op).Add(1)
 	f.mu.Lock()
 	d := f.decide
+	k := opPath{op, path}
+	f.nth[k]++
+	n := f.nth[k]
 	f.mu.Unlock()
-	n := int(f.counter(op).Add(1))
 	a := d(op, n, size)
 	if a.Delay > 0 {
 		time.Sleep(a.Delay)
@@ -111,8 +129,10 @@ func (f *FS) act(op Op, size int) Action {
 
 // WriteFile is the whole-file path.
 func (f *FS) WriteFile(p string, data []byte, perm os.FileMode) error {
-	if a := f.act(OpWriteFile, len(data)); a.Err != nil {
-		if a.Short >= 0 && a.Short < len(data) {
+	if a := f.act(OpWriteFile, p, len(data)); a.Err != nil {
+		// Same rule as WriteAt: Short <= 0 writes nothing and leaves the file
+		// as it was; only a positive Short leaves a prefix behind.
+		if a.Short > 0 && a.Short < len(data) {
 			_ = f.FS.WriteFile(p, data[:a.Short], perm)
 		}
 		return a.Err
@@ -127,18 +147,19 @@ func (f *FS) OpenFile(p string) (filesystem.File, error) {
 		return nil, err
 	}
 	if w, ok := in.(filesystem.WritableFile); ok {
-		return &wfile{WritableFile: w, fs: f}, nil
+		return &wfile{WritableFile: w, fs: f, path: p}, nil
 	}
 	return in, nil
 }
 
 type wfile struct {
 	filesystem.WritableFile
-	fs *FS
+	fs   *FS
+	path string
 }
 
 func (w *wfile) WriteAt(p []byte, off int64) (int, error) {
-	a := w.fs.act(OpWriteAt, len(p))
+	a := w.fs.act(OpWriteAt, w.path, len(p))
 	if a.Err == nil {
 		return w.WritableFile.WriteAt(p, off)
 	}
@@ -151,21 +172,21 @@ func (w *wfile) WriteAt(p []byte, off int64) (int, error) {
 }
 
 func (w *wfile) Sync() error {
-	if a := w.fs.act(OpSync, 0); a.Err != nil {
+	if a := w.fs.act(OpSync, w.path, 0); a.Err != nil {
 		return a.Err
 	}
 	return w.WritableFile.Sync()
 }
 
 func (w *wfile) Truncate(size int64) error {
-	if a := w.fs.act(OpTruncate, int(size)); a.Err != nil {
+	if a := w.fs.act(OpTruncate, w.path, int(size)); a.Err != nil {
 		return a.Err
 	}
 	return w.WritableFile.Truncate(size)
 }
 
 func (w *wfile) Close() error {
-	a := w.fs.act(OpClose, 0)
+	a := w.fs.act(OpClose, w.path, 0)
 	err := w.WritableFile.Close() // the descriptor is released either way
 	if a.Err != nil {
 		return a.Err

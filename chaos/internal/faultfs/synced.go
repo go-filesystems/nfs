@@ -48,7 +48,7 @@ func (s *Synced) WriteFile(p string, data []byte, perm os.FileMode) error {
 // Sync makes what was written durable, or, when the decision function fails
 // it, takes it back.
 func (s *Synced) Sync() error {
-	a := s.FS.act(OpSync, 0)
+	a := s.FS.act(OpSync, "", 0)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if a.Err != nil {

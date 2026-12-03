@@ -117,6 +117,27 @@ func TestPumpStopsWhenTheDestinationFails(t *testing.T) {
 	srcIn.Close()
 }
 
+// A pump whose SOURCE ends must stop: reading an ended source again and again
+// is a spin, not a pump.
+func TestPumpStopsWhenTheSourceEnds(t *testing.T) {
+	p := &Proxy{counts: map[string]int{}, live: map[net.Conn]struct{}{}}
+	p.cfg.Store(&Config{})
+	srcIn, src := net.Pipe()
+	dstOut, dst := net.Pipe()
+	defer dstOut.Close()
+	done := make(chan struct{})
+	go func() {
+		p.pump(1, "c2s", src, &sink{c: dst}, src, dst)
+		close(done)
+	}()
+	srcIn.Close()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the pump kept reading a source that had ended")
+	}
+}
+
 // With Fragment set, the wire really carries more fragments than records.
 func TestFragmentFaultPutsManyFragmentsOnTheWire(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -169,7 +190,7 @@ func TestHandleOnAClosedProxy(t *testing.T) {
 	p := &Proxy{target: b.ln.Addr().String(), live: map[net.Conn]struct{}{}, closed: true}
 	cl, sv := net.Pipe()
 	defer sv.Close()
-	p.handle(cl)
+	p.handle(cl, 1)
 	if len(p.live) != 0 {
 		t.Fatalf("a closed proxy tracks %d connections", len(p.live))
 	}
@@ -187,7 +208,7 @@ func TestHandleOnAClosedProxy(t *testing.T) {
 	p2 := &Proxy{target: "127.0.0.1:1", live: map[net.Conn]struct{}{}}
 	cl2, sv2 := net.Pipe()
 	defer sv2.Close()
-	p2.handle(cl2)
+	p2.handle(cl2, 1)
 	sv2.SetReadDeadline(time.Now().Add(time.Second))
 	if _, err := sv2.Read(make([]byte, 1)); err == nil || strings.Contains(err.Error(), "timeout") {
 		t.Fatalf("unreachable target: %v", err)
@@ -372,12 +393,14 @@ func TestFragmentReframes(t *testing.T) {
 // wireFragments counts the fragments writeFragments produces on the wire.
 func TestWriteFragmentsShapes(t *testing.T) {
 	var many, split, zero, single int
+	splitCh := make(chan int, 1)
 	for seed := uint64(0); seed < 200; seed++ {
 		cl, sv := net.Pipe()
 		payload := bytes.Repeat([]byte{7}, 300)
 		go func() {
 			s := &sink{c: cl}
 			s.writeFragments(payload, rand.New(rand.NewPCG(seed, 1)))
+			splitCh <- s.splits
 			cl.Close()
 		}()
 		raw, _ := io.ReadAll(sv)
@@ -408,10 +431,12 @@ func TestWriteFragmentsShapes(t *testing.T) {
 		if sawZero {
 			zero++
 		}
-		_ = split
+		if <-splitCh > 0 {
+			split++
+		}
 	}
-	if many == 0 || single == 0 || zero == 0 {
-		t.Fatalf("shapes not covered: many %d single %d zero-length %d", many, single, zero)
+	if many == 0 || single == 0 || zero == 0 || split == 0 {
+		t.Fatalf("shapes not covered: many %d single %d zero-length %d split record mark %d", many, single, zero, split)
 	}
 }
 

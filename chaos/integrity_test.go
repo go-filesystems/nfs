@@ -1,6 +1,7 @@
 package chaos
 
 import (
+	"fmt"
 	"testing"
 	"time"
 
@@ -77,31 +78,76 @@ func TestIntegritySyncedCommitSyncFailures(t *testing.T) {
 	}
 }
 
-// The same through the fault proxy: delayed and reordered records, CALLs and
-// REPLYs re-framed as fragments, connections reset. Each writer owns its
-// blocks, so a retransmission can only repeat identical bytes.
+// perWorker gives each worker its own proxy listener, so its fault decisions
+// are keyed by the worker, not by the order the workers happened to connect.
+func perWorker(t *testing.T, px *faultproxy.Proxy) func(int) string {
+	return func(worker int) string {
+		a, err := px.AddrFor(worker)
+		if err != nil {
+			t.Errorf("proxy listener for worker %d: %v", worker, err)
+			return px.Addr()
+		}
+		return a
+	}
+}
+
+// The same through the fault proxy: dropped (the client retransmits the same
+// xid), delayed and reordered records, CALLs and REPLYs re-framed as
+// fragments, connections reset. Each writer owns its blocks, so a
+// retransmission can only repeat identical bytes. Duplicated records are in
+// TestIntegrityProxyDuplicates.
 func TestIntegrityProxy(t *testing.T) {
 	e := newEnv(t)
-	px, err := faultproxy.Start(e.addr, faultproxy.Config{
-		Seed:     7,
-		ToServer: faultproxy.Faults{Fragment: 0.4, Delay: 0.2, Reset: 0.01, MaxDelay: 3 * time.Millisecond},
-		ToClient: faultproxy.Faults{Fragment: 0.4, Delay: 0.2, Reset: 0.01, MaxDelay: 3 * time.Millisecond},
-	})
+	f := faultproxy.Faults{Fragment: 0.4, Delay: 0.2, Drop: 0.01, Reorder: 0.1, Reset: 0.01, MaxDelay: 3 * time.Millisecond}
+	px, err := faultproxy.Start(e.addr, faultproxy.Config{Seed: 7, ToServer: f, ToClient: f})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer px.Close()
 	w := newWorkload(t, e, px.Addr(), 7)
+	w.dial = perWorker(t, px)
 	w.run(t, e.addr)
 	px.Quiesce()
 	t.Log(px.Describe())
 	if w.okWrites == 0 {
 		t.Fatalf("no write succeeded through the proxy; %s", px.Describe())
 	}
-	if px.Counts()["fragment"] == 0 {
-		t.Fatal("the proxy never fragmented a record")
+	c := px.Counts()
+	for _, k := range []string{"fragment", "delay", "reorder"} {
+		if c[k] == 0 {
+			t.Fatalf("the proxy never injected %q: %s", k, px.Describe())
+		}
 	}
 	w.verdicts(t, "proxy/")
+}
+
+// Duplicated records reach the server end to end. A copy of an OLD write that
+// lands after a newer write of the same block overwrites it: that is the
+// missing duplicate request cache (go-filesystems/nfs#56) and shows as I6
+// (stale), which is recorded as an observation, not asserted. A duplicate can
+// never lose, tear or invent data, so I1, I3 and I4 stay strict.
+func TestIntegrityProxyDuplicates(t *testing.T) {
+	e := newEnv(t)
+	f := faultproxy.Faults{Dup: 0.3, Fragment: 0.3, MaxDelay: 4 * time.Millisecond}
+	px, err := faultproxy.Start(e.addr, faultproxy.Config{Seed: 11, ToServer: f, ToClient: f})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer px.Close()
+	w := newWorkload(t, e, px.Addr(), 11)
+	w.dial = perWorker(t, px)
+	w.run(t, e.addr)
+	px.Quiesce()
+	if px.Counts()["dup"] == 0 {
+		t.Fatalf("the proxy never duplicated a record: %s", px.Describe())
+	}
+	w.verdictsOf(t, "proxy-dup/", "I1", "I3", "I4")
+	w.mu.Lock()
+	stale := w.counts[blockoracle.KindStale]
+	w.mu.Unlock()
+	record("proxy-dup/I6", fmt.Sprintf("OBSERVED go-filesystems/nfs#56: %d stale", stale))
+	t.Logf("duplicates fired %d; stale blocks after a duplicate: %d (go-filesystems/nfs#56); %s",
+		px.Counts()["dup"], stale, px.Describe())
 }
 
 // Overlapping writers: several writers hit the SAME blocks at once. Any of the

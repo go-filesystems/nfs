@@ -189,11 +189,11 @@ func (v Violation) String() string {
 type state int
 
 const (
-	statePending state = iota // issued, no verdict: may or may not have landed
-	stateFailed               // the client gave up (timeout, reset): may land at ANY later time
-	stateWeak                 // acknowledged UNSTABLE: not yet durable (see Write.Committed)
-	stateAcked                // acknowledged and durable: must survive
-	stateRejected             // the server REPLIED with an error: must not land after the reply
+	statePending  state = iota // issued, no verdict: may or may not have landed
+	stateFailed                // the client gave up (timeout, reset): may land at ANY later time
+	stateWeak                  // acknowledged UNSTABLE: not yet durable (see Write.Committed)
+	stateAcked                 // acknowledged and durable: must survive
+	stateRejected              // the server REPLIED with an error: must not land after the reply
 )
 
 type attempt struct {

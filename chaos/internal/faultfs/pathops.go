@@ -23,49 +23,49 @@ func (f *FS) Count(op Op) int {
 }
 
 func (f *FS) DeleteFile(p string) error {
-	if a := f.act(OpDeleteFile, 0); a.Err != nil {
+	if a := f.act(OpDeleteFile, p, 0); a.Err != nil {
 		return a.Err
 	}
 	return f.FS.DeleteFile(p)
 }
 
 func (f *FS) DeleteDir(p string) error {
-	if a := f.act(OpDeleteDir, 0); a.Err != nil {
+	if a := f.act(OpDeleteDir, p, 0); a.Err != nil {
 		return a.Err
 	}
 	return f.FS.DeleteDir(p)
 }
 
 func (f *FS) Rename(a, b string) error {
-	if x := f.act(OpRename, 0); x.Err != nil {
+	if x := f.act(OpRename, a, 0); x.Err != nil {
 		return x.Err
 	}
 	return f.FS.Rename(a, b)
 }
 
 func (f *FS) MkDir(p string, perm os.FileMode) error {
-	if a := f.act(OpMkDir, 0); a.Err != nil {
+	if a := f.act(OpMkDir, p, 0); a.Err != nil {
 		return a.Err
 	}
 	return f.FS.MkDir(p, perm)
 }
 
 func (f *FS) Symlink(target, link string) error {
-	if a := f.act(OpSymlink, 0); a.Err != nil {
+	if a := f.act(OpSymlink, link, 0); a.Err != nil {
 		return a.Err
 	}
 	return f.FS.Symlink(target, link)
 }
 
 func (f *FS) Link(a, b string) error {
-	if x := f.act(OpLink, 0); x.Err != nil {
+	if x := f.act(OpLink, b, 0); x.Err != nil {
 		return x.Err
 	}
 	return f.FS.Link(a, b)
 }
 
 func (f *FS) Truncate(p string, size int64) error {
-	if a := f.act(OpTruncPath, int(size)); a.Err != nil {
+	if a := f.act(OpTruncPath, p, int(size)); a.Err != nil {
 		return a.Err
 	}
 	return f.FS.Truncate(p, size)

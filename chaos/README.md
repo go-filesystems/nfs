@@ -66,14 +66,23 @@ no PANIC-only catches): the oracles are tested to detect what they claim to.
 
 | Fault | Where | Covered by |
 |-------|-------|------------|
-| delay, fragment, reset | proxy, both directions | `TestIntegrityProxy`, `FuzzProxySequence` |
-| duplicate, reorder | proxy | I5 tests (sequential duplicate; duplicate while the original runs) |
+| delay, fragment, drop, reorder, reset | proxy, both directions, one proxy stream per worker | `TestIntegrityProxy` (asserts each fault fired), `FuzzProxySequence` (drop, reorder; no duplicate, see #56) |
+| duplicate (also of a fragmented record) | proxy | `TestIntegrityProxyDuplicates` (I1, I3, I4 strict; I6 stale blocks recorded as `OBSERVED go-filesystems/nfs#56`, not asserted); by hand: the I5 tests in `protocol_test.go` |
 | fragmented records, layouts and one byte at a time | direct and proxy | `TestFragmentedRecords` |
 | never-ending / oversized record | direct | `TestFragmentedRecords`, `TestFramingBombIsBounded`, `FuzzRawRecords` |
-| ENOSPC, EIO, short write, sync fail, close fail | faultfs | `fault_test.go` |
+| oversized record under `ulimit -v` | server process, RLIMIT_AS 2 GiB | `TestFramingBombUnderAddressSpaceLimit` (linux, without `-race`; own CI step, `CHAOS_REQUIRE_LIMIT=1` makes a skip a failure) |
+| ENOSPC, EIO, short write, sync fail, close fail | faultfs | `fault_test.go`, `TestIntegritySyncedCommitSyncFailures` |
 | slow sync | faultfs | `fault_test.go` |
 | restart with the same key | env | I2, I1 |
-| SIGKILL of the server process | real process | `TestSigkillKeepsAcknowledgedWrites` (unix) |
+| SIGKILL of the server process, mid-flight and idle | real process | `TestSigkillWhileWritesAreInFlight` (unix) |
+| power cut between UNSTABLE WRITE and COMMIT | real process, volume mode | `TestPowerCutLosesUncommittedBatchesAndTheClientResends`, `TestIntegritySyncedUnstableCommit` |
+| model vs server, one and several connections, UNSTABLE+COMMIT, files over 4 KiB | direct | `TestModelBased`, `TestModelBasedAcrossConnections`, `TestConcurrentOverlappingWritesAreLinearizablePerBlock` |
+
+Determinism: the proxy numbers its connections per stream (`Proxy.AddrFor`), so
+with one stream per worker the same seed replays the same faults whatever order
+the connections arrive in. `faultfs` numbers operations per (operation, path)
+since the last `Set`, so `Nth` and `EveryNth` do not depend on which file the
+server touches first. `Close` on the proxy joins every goroutine it started.
 
 ## Baseline on the current server
 
@@ -103,7 +112,10 @@ WRITE and SETATTR size execute twice. MKNOD answers NOTSUPP and is not judged.
 A listed invariant that fails is SKIPPED with the issue named (so CI is green
 and the failure is visible in the log); one that is not listed fails; one that
 is listed and passes fails with "remove it from knownIssues", so the list
-cannot rot. `CHAOS_STRICT=1` turns the skips into failures.
+cannot rot. `CHAOS_STRICT=1` turns the skips into failures. Known entries are
+per sub-case (for example one I5 operation), so a fix removes exactly its own
+entry; compare failure labels, not counts. CI runs the strict form in a
+non-required job (`chaos-strict`) and keeps its verdict table as an artifact.
 
 ## Sizes and bounds
 

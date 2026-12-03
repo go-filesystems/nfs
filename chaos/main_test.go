@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"testing"
 
@@ -22,6 +23,9 @@ const (
 	envServerDir     = "CHAOS_SERVER_DIR"
 	envServerKeyFile = "CHAOS_SERVER_KEYFILE"
 	envServerSynced  = "CHAOS_SERVER_SYNCED"
+	// envServerAS is an address-space limit in bytes the server process puts on
+	// itself before it opens anything (`ulimit -v`).
+	envServerAS = "CHAOS_SERVER_RLIMIT_AS"
 )
 
 func TestMain(m *testing.M) {
@@ -38,6 +42,15 @@ func TestMain(m *testing.M) {
 // serveForever exports dir read-write on a loopback port, prints
 // "ADDR <host:port>" on stdout, and serves until the process dies.
 func serveForever(dir, keyFile string) error {
+	if s := os.Getenv(envServerAS); s != "" {
+		n, err := strconv.ParseUint(s, 10, 64)
+		if err != nil {
+			return err
+		}
+		if err := limitAddressSpace(n); err != nil {
+			return err
+		}
+	}
 	key, err := os.ReadFile(keyFile)
 	if err != nil {
 		return err

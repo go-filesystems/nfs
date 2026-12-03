@@ -27,6 +27,9 @@ type workload struct {
 	commitEvery int  // UNSTABLE writes per COMMIT (0 = 1)
 	shared      bool // every writer uses the same block range
 	seed        uint64
+	// dial, when set, gives worker n (writers 1.., readers 1000..) its own
+	// address, so a fault proxy keys each worker's decisions by a stable id.
+	dial func(worker int) string
 
 	mu         sync.Mutex
 	counts     map[blockoracle.Kind]int
@@ -72,9 +75,15 @@ func invariant(k blockoracle.Kind) string {
 // verdicts reports each of I1, I3, I4, I6 through check, once per test.
 func (w *workload) verdicts(t *testing.T, prefix string) {
 	t.Helper()
+	w.verdictsOf(t, prefix, "I1", "I3", "I4", "I6")
+}
+
+// verdictsOf is verdicts for the listed invariants only.
+func (w *workload) verdictsOf(t *testing.T, prefix string, ids ...string) {
+	t.Helper()
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	for _, id := range []string{"I1", "I3", "I4", "I6"} {
+	for _, id := range ids {
 		n := 0
 		for k, c := range w.counts {
 			if invariant(k) == id {
@@ -104,8 +113,16 @@ func (w *workload) send(cl *nfsclient.Client, wr *blockoracle.Write, mode uint32
 	return res, false
 }
 
+// addrOf is the address worker n connects to.
+func (w *workload) addrOf(worker int) string {
+	if w.dial != nil {
+		return w.dial(worker)
+	}
+	return w.addr
+}
+
 func (w *workload) writer(id int) {
-	cl := nfsclient.New(w.addr)
+	cl := nfsclient.New(w.addrOf(id + 1))
 	defer cl.Close()
 	rng := rand.New(rand.NewPCG(w.seed, uint64(id)))
 	base := id * w.blocksEach
@@ -174,7 +191,7 @@ func (w *workload) writer(id int) {
 }
 
 func (w *workload) reader(id int, stop <-chan struct{}) {
-	cl := nfsclient.New(w.addr)
+	cl := nfsclient.New(w.addrOf(1000 + id))
 	defer cl.Close()
 	rng := rand.New(rand.NewPCG(w.seed, uint64(1000+id)))
 	total := w.span()

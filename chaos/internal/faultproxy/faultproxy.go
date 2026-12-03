@@ -72,8 +72,9 @@ type Proxy struct {
 	cfg    atomic.Pointer[Config]
 	seed   int64
 
-	run  sync.WaitGroup // every goroutine the proxy started; Close joins them
+	run  sync.WaitGroup // accept loop and pumps; Close joins them
 	conn atomic.Int32
+	stop chan struct{} // closed by Close: cuts every pending sleep short
 
 	mu      sync.Mutex
 	idle    *sync.Cond // signalled when delayed reaches zero
@@ -81,6 +82,7 @@ type Proxy struct {
 	events  []Event
 	counts  map[string]int
 	live    map[net.Conn]struct{}
+	extra   []net.Listener // per-stream listeners (AddrFor)
 	closed  bool
 }
 
@@ -96,7 +98,7 @@ func Start(target string, cfg Config) (*Proxy, error) {
 	if err != nil {
 		return nil, err
 	}
-	p := &Proxy{ln: ln, target: target, seed: cfg.Seed, counts: map[string]int{}, live: map[net.Conn]struct{}{}}
+	p := &Proxy{ln: ln, target: target, seed: cfg.Seed, stop: make(chan struct{}), counts: map[string]int{}, live: map[net.Conn]struct{}{}}
 	p.idle = sync.NewCond(&p.mu)
 	p.cfg.Store(&cfg)
 	p.run.Add(1)
@@ -185,9 +187,17 @@ func (p *Proxy) ResetAll() {
 // Close stops listening and drops every connection.
 func (p *Proxy) Close() error {
 	p.mu.Lock()
+	first := !p.closed
 	p.closed = true
+	extra := p.extra
 	p.mu.Unlock()
+	if first {
+		close(p.stop)
+	}
 	err := p.ln.Close()
+	for _, ln := range extra {
+		_ = ln.Close()
+	}
 	p.ResetAll()
 	p.run.Wait() // the accept loop, and the handle it may be inside
 	p.Quiesce()
@@ -224,15 +234,53 @@ func (p *Proxy) track(c net.Conn, add bool) bool {
 	return true
 }
 
+// streamBase separates the ids of per-stream listeners from accept order: the
+// stream id of the k-th connection to AddrFor(s) is s*streamBase+k, and plain
+// accept-order ids stay below it.
+const streamBase = 1 << 16
+
+// AddrFor returns the address of a listener dedicated to one client stream (a
+// worker). Each connection to it draws its decisions from a generator keyed by
+// (seed, stream, k-th connection of that stream) instead of the accept order
+// across ALL clients, so with one stream per worker the same seed replays the
+// same decisions however the workers interleave. stream must be >= 1.
+func (p *Proxy) AddrFor(stream int) (string, error) {
+	if stream < 1 || stream >= 1<<14 {
+		return "", fmt.Errorf("faultproxy: stream %d out of range", stream)
+	}
+	ln, err := listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", err
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		ln.Close()
+		return "", net.ErrClosed
+	}
+	p.extra = append(p.extra, ln)
+	p.run.Add(1) // under mu and before closed is set: never races Close's Wait
+	p.mu.Unlock()
+	go func() {
+		defer p.run.Done()
+		var k int
+		for c, err := ln.Accept(); err == nil; c, err = ln.Accept() {
+			k++
+			p.handle(c, stream*streamBase+k)
+		}
+	}()
+	return ln.Addr().String(), nil
+}
+
 func (p *Proxy) accept() {
 	for c, err := p.ln.Accept(); err == nil; c, err = p.ln.Accept() {
-		p.handle(c)
+		p.handle(c, int(p.conn.Add(1)))
 	}
 }
 
 // handle connects an accepted client connection to the target and starts the
 // two pumps. A closed proxy, or an unreachable target, closes the client.
-func (p *Proxy) handle(c net.Conn) {
+func (p *Proxy) handle(c net.Conn, n int) {
 	s, err := dialTarget("tcp", p.target)
 	if err != nil {
 		c.Close()
@@ -244,17 +292,31 @@ func (p *Proxy) handle(c net.Conn) {
 		s.Close()
 		return
 	}
-	n := int(p.conn.Add(1))
 	cs := &sink{c: c}
 	ss := &sink{c: s}
-	go p.pump(n, "c2s", c, ss, c, s)
-	go p.pump(n, "s2c", s, cs, c, s)
+	// handle runs inside the accept goroutine, which is itself counted in run,
+	// so this Add never races the Wait in Close.
+	p.run.Add(2)
+	go func() { defer p.run.Done(); p.pump(n, "c2s", c, ss, c, s) }()
+	go func() { defer p.run.Done(); p.pump(n, "s2c", s, cs, c, s) }()
+}
+
+// sleep waits d, or less when the proxy is closing so Close does not sit out a
+// delay it no longer needs.
+func (p *Proxy) sleep(d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+	case <-p.stop:
+	}
 }
 
 // sink serialises whole-record writes to one socket.
 type sink struct {
-	mu sync.Mutex
-	c  net.Conn
+	mu     sync.Mutex
+	c      net.Conn
+	splits int // record marks written as two TCP writes (observable by tests)
 }
 
 func (s *sink) write(b []byte) error {
@@ -287,6 +349,7 @@ func (s *sink) writeFragments(payload []byte, rng *rand.Rand) error {
 		binary.BigEndian.PutUint32(hdr[:], v)
 		if rng.IntN(3) == 0 {
 			cut := 1 + rng.IntN(3)
+			s.splits++
 			w.write(hdr[:cut])
 			time.Sleep(time.Duration(rng.IntN(300)) * time.Microsecond)
 			w.write(hdr[cut:])
@@ -323,7 +386,7 @@ func readFragment(r io.Reader, out []byte) ([]byte, bool, error) {
 		v = 0 // a short header says nothing; the error is returned below
 	}
 	n := int(v &^ 0x8000_0000)
-	if len(out)+n > maxRecord {
+	if n > maxRecord-len(out) { // not len(out)+n: that can overflow a 32-bit int
 		return nil, false, fmt.Errorf("faultproxy: record over %d bytes", maxRecord)
 	}
 	off := len(out)
@@ -403,13 +466,20 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 		}
 		if delay {
 			p.note(conn, dir, rec, "delay", size)
-			time.Sleep(sleepFor())
+			p.sleep(sleepFor())
 		}
 		if dup {
 			p.note(conn, dir, rec, "dup", size)
 			d := sleepFor()
+			// The copy is re-framed like the original when the record is
+			// fragmented, with its own generator (rand.Rand is not concurrent).
+			dupRng := rand.New(rand.NewPCG(rng.Uint64(), rng.Uint64()))
 			p.later(func() {
-				time.Sleep(d)
+				p.sleep(d)
+				if frag {
+					_ = dst.writeFragments(payload, dupRng)
+					return
+				}
 				_ = dst.write(frame(payload))
 			})
 		}
@@ -420,7 +490,7 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 			// own generator, drawn from this one while still on the pump goroutine.
 			late := rand.New(rand.NewPCG(rng.Uint64(), rng.Uint64()))
 			p.later(func() {
-				time.Sleep(d)
+				p.sleep(d)
 				_ = send(late)
 			})
 			continue
