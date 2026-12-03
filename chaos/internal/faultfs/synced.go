@@ -1,6 +1,8 @@
 package faultfs
 
 import (
+	"errors"
+	"io/fs"
 	"os"
 	"sync"
 )
@@ -39,12 +41,18 @@ func NewSynced(fs *FS) *Synced {
 func (s *Synced) WriteFile(p string, data []byte, perm os.FileMode) error {
 	s.mu.Lock()
 	if _, ok := s.undo[p]; !ok {
-		if old, err := s.FS.ReadFile(p); err == nil {
+		old, err := s.FS.ReadFile(p)
+		switch {
+		case err == nil:
 			s.undo[p] = old
-		} else {
+		case errors.Is(err, fs.ErrNotExist):
 			// Created since the last good Sync: a power cut removes it.
 			s.undo[p] = nil
 			s.created[p] = true
+		default:
+			// The old content is unknown, so the write could not be taken back.
+			s.mu.Unlock()
+			return err
 		}
 	}
 	s.mu.Unlock()

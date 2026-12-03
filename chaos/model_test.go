@@ -264,11 +264,15 @@ func modelAcrossConnections(t *testing.T, synced bool) {
 // acknowledged. After all connections are done each block must hold ONE write's
 // id (no tearing), a write that touched that block, and not a write that was
 // acknowledged BEFORE another write to the same block was sent: that later write
-// overwrote it, so seeing it is a lost update or a reordering. A quiet sweep
-// follows the concurrent phase (one connection writes each block, then another
-// does) so the last writer of every block is known exactly, as in blockoracle's
-// `superseded`. In the synced mode some writes are UNSTABLE, writers COMMIT, and
-// a power cut follows the last COMMIT: a COMMIT that did not sync loses them.
+// overwrote it, so seeing it is a lost update or a reordering. The blocks are
+// judged twice: once right after the concurrent phase (this is the only judgment
+// of what the concurrent writers left: tearing, an id nobody wrote, a reordered
+// overlap), and once after a quiet sweep (one connection writes each block, then
+// another does, twice) that overwrites every block, so the last writer of each is
+// known exactly, as in blockoracle's `superseded`. The second judgment checks the
+// sweep, not the concurrent phase. In the synced mode some writes are UNSTABLE,
+// writers COMMIT, and a power cut follows the last COMMIT: a COMMIT that did not
+// sync loses the sweep.
 func TestConcurrentOverlappingWritesAreLinearizablePerBlock(t *testing.T) {
 	for _, synced := range []bool{false, true} {
 		name := "osfs"
@@ -319,6 +323,50 @@ func concurrentOverlap(t *testing.T, synced bool) {
 		}
 		return 2
 	}
+	// judge reads the file back and returns what is wrong with its blocks, or "".
+	judge := func(when string) string {
+		at, err := cl0.Getattr(fh)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := cl0.ReadAll(fh, at.Size, 4096)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		for b := 0; b < blocks; b++ {
+			var part []byte
+			if b*blk < len(got) {
+				part = got[b*blk : min((b+1)*blk, len(got))]
+			}
+			var final uint64
+			if len(part) >= 8 {
+				final = binary.BigEndian.Uint64(part)
+			}
+			for i := 0; i+8 <= len(part); i += 8 {
+				if binary.BigEndian.Uint64(part[i:]) != final {
+					return fmt.Sprintf("%s: block %d is torn: it holds more than one write's bytes", when, b)
+				}
+			}
+			var fin wrec // id 0: the block as it was created, empty
+			found := final == 0
+			for _, r := range recs[b] {
+				if r.id == final {
+					fin, found = r, true
+				}
+			}
+			if !found {
+				return fmt.Sprintf("%s: block %d holds id %d, which no write to it carried", when, b, final)
+			}
+			for _, r := range recs[b] {
+				if r.send > fin.ack {
+					return fmt.Sprintf("%s: block %d holds write %d (acked at %d), but write %d was sent at %d, after it: a lost update or a reordering", when, b, final, fin.ack, r.id, r.send)
+				}
+			}
+		}
+		return ""
+	}
 	var wg sync.WaitGroup
 	for id := range writers {
 		wg.Add(1)
@@ -342,6 +390,13 @@ func concurrentOverlap(t *testing.T, synced bool) {
 		}()
 	}
 	wg.Wait()
+	// Judge the blocks the concurrent phase left, BEFORE the sweep overwrites
+	// every one of them: a torn block or a reordered overlapping write is seen
+	// here or nowhere.
+	if bad := judge("before the sweep"); bad != "" {
+		check(t, "M3-concurrent-overlap", true, bad)
+		return
+	}
 	// The quiet sweep: write n by connection A is acknowledged before write n+1
 	// by connection B is sent, over every block, twice.
 	// In the synced mode the sweep is UNSTABLE, so only the COMMIT makes it
@@ -371,50 +426,6 @@ func concurrentOverlap(t *testing.T, synced bool) {
 		}
 		e.syn.Lose() // a power cut right after the last COMMIT
 	}
-	at, err := cl0.Getattr(fh)
-	if err != nil {
-		t.Fatal(err)
-	}
-	got, err := cl0.ReadAll(fh, at.Size, 4096)
-	if err != nil {
-		t.Fatal(err)
-	}
-	bad := ""
-	for b := 0; b < blocks && bad == ""; b++ {
-		var part []byte
-		if b*blk < len(got) {
-			part = got[b*blk : min((b+1)*blk, len(got))]
-		}
-		var final uint64
-		if len(part) >= 8 {
-			final = binary.BigEndian.Uint64(part)
-		}
-		for i := 0; i+8 <= len(part); i += 8 {
-			if binary.BigEndian.Uint64(part[i:]) != final {
-				bad = fmt.Sprintf("block %d is torn: it holds more than one write's bytes", b)
-				break
-			}
-		}
-		if bad != "" {
-			break
-		}
-		var fin wrec // id 0: the block as it was created, empty
-		found := final == 0
-		for _, r := range recs[b] {
-			if r.id == final {
-				fin, found = r, true
-			}
-		}
-		if !found {
-			bad = fmt.Sprintf("block %d holds id %d, which no write to it carried", b, final)
-			continue
-		}
-		for _, r := range recs[b] {
-			if r.send > fin.ack {
-				bad = fmt.Sprintf("block %d holds write %d (acked at %d), but write %d was sent at %d, after it: a lost update or a reordering", b, final, fin.ack, r.id, r.send)
-				break
-			}
-		}
-	}
+	bad := judge("after the sweep")
 	check(t, "M3-concurrent-overlap", bad != "", bad)
 }
