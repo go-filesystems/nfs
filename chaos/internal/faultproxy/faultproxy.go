@@ -72,14 +72,16 @@ type Proxy struct {
 	cfg    atomic.Pointer[Config]
 	seed   int64
 
-	wg   sync.WaitGroup // delayed writes
+	run  sync.WaitGroup // every goroutine the proxy started; Close joins them
 	conn atomic.Int32
 
-	mu     sync.Mutex
-	events []Event
-	counts map[string]int
-	live   map[net.Conn]struct{}
-	closed bool
+	mu      sync.Mutex
+	idle    *sync.Cond // signalled when delayed reaches zero
+	delayed int        // delayed or reordered writes still pending
+	events  []Event
+	counts  map[string]int
+	live    map[net.Conn]struct{}
+	closed  bool
 }
 
 // listen is net.Listen; a test replaces it to make Start's listen fail.
@@ -95,8 +97,13 @@ func Start(target string, cfg Config) (*Proxy, error) {
 		return nil, err
 	}
 	p := &Proxy{ln: ln, target: target, seed: cfg.Seed, counts: map[string]int{}, live: map[net.Conn]struct{}{}}
+	p.idle = sync.NewCond(&p.mu)
 	p.cfg.Store(&cfg)
-	go p.accept()
+	p.run.Add(1)
+	go func() {
+		defer p.run.Done()
+		p.accept()
+	}()
 	return p, nil
 }
 
@@ -136,7 +143,42 @@ func (p *Proxy) Describe() string {
 
 // Quiesce waits until every delayed or reordered record has been delivered, so
 // that no late copy of an earlier record can still arrive.
-func (p *Proxy) Quiesce() { p.wg.Wait() }
+func (p *Proxy) Quiesce() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.delayed > 0 {
+		p.idle.Wait()
+	}
+}
+
+// spawn starts f as a proxy goroutine that Close joins. delay marks it as a
+// pending delayed write, which Quiesce waits for. It reports false, starting
+// nothing, once the proxy is closed: Add never races Close's Wait.
+func (p *Proxy) spawn(delay bool, f func()) bool {
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		return false
+	}
+	p.run.Add(1)
+	if delay {
+		p.delayed++
+	}
+	p.mu.Unlock()
+	go func() {
+		defer p.run.Done()
+		f()
+		if delay {
+			p.mu.Lock()
+			p.delayed--
+			if p.delayed == 0 {
+				p.idle.Broadcast()
+			}
+			p.mu.Unlock()
+		}
+	}()
+	return true
+}
 
 // ResetAll aborts every live connection with an RST.
 func (p *Proxy) ResetAll() {
@@ -158,7 +200,7 @@ func (p *Proxy) Close() error {
 	p.mu.Unlock()
 	err := p.ln.Close()
 	p.ResetAll()
-	p.wg.Wait()
+	p.run.Wait()
 	return err
 }
 
@@ -215,8 +257,15 @@ func (p *Proxy) handle(c net.Conn) {
 	n := int(p.conn.Add(1))
 	cs := &sink{c: c}
 	ss := &sink{c: s}
-	go p.pump(n, "c2s", c, ss, c, s)
-	go p.pump(n, "s2c", s, cs, c, s)
+	if !p.spawn(false, func() { p.pump(n, "c2s", c, ss, c, s) }) {
+		rst(c)
+		rst(s)
+		return
+	}
+	if !p.spawn(false, func() { p.pump(n, "s2c", s, cs, c, s) }) {
+		rst(c)
+		rst(s)
+	}
 }
 
 // sink serialises whole-record writes to one socket.
@@ -376,22 +425,25 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 		if dup {
 			p.note(conn, dir, rec, "dup", size)
 			d := sleepFor()
-			p.wg.Add(1)
-			go func() {
-				defer p.wg.Done()
+			p.spawn(true, func() {
 				time.Sleep(d)
 				_ = dst.write(frame(payload))
-			}()
+			})
 		}
 		if reorder {
 			p.note(conn, dir, rec, "reorder", size)
 			d := sleepFor()
-			p.wg.Add(1)
-			go func() {
-				defer p.wg.Done()
+			// rand.Rand is not safe for concurrent use: the late send gets its
+			// own generator, drawn from this one while still on the pump goroutine.
+			late := rand.New(rand.NewPCG(rng.Uint64(), rng.Uint64()))
+			p.spawn(true, func() {
 				time.Sleep(d)
-				_ = send()
-			}()
+				if frag {
+					_ = dst.writeFragments(payload, late)
+					return
+				}
+				_ = dst.write(frame(payload))
+			})
 			continue
 		}
 		if err := send(); err != nil {
