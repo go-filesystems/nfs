@@ -151,33 +151,22 @@ func (p *Proxy) Quiesce() {
 	}
 }
 
-// spawn starts f as a proxy goroutine that Close joins. delay marks it as a
-// pending delayed write, which Quiesce waits for. It reports false, starting
-// nothing, once the proxy is closed: Add never races Close's Wait.
-func (p *Proxy) spawn(delay bool, f func()) bool {
+// later runs f on its own goroutine as a pending delayed write, which Quiesce
+// and Close wait for. The count lives under mu, so a late start never races a
+// waiter the way a WaitGroup Add against Wait would.
+func (p *Proxy) later(f func()) {
 	p.mu.Lock()
-	if p.closed {
-		p.mu.Unlock()
-		return false
-	}
-	p.run.Add(1)
-	if delay {
-		p.delayed++
-	}
+	p.delayed++
 	p.mu.Unlock()
 	go func() {
-		defer p.run.Done()
 		f()
-		if delay {
-			p.mu.Lock()
-			p.delayed--
-			if p.delayed == 0 {
-				p.idle.Broadcast()
-			}
-			p.mu.Unlock()
+		p.mu.Lock()
+		p.delayed--
+		if p.delayed == 0 {
+			p.idle.Broadcast()
 		}
+		p.mu.Unlock()
 	}()
-	return true
 }
 
 // ResetAll aborts every live connection with an RST.
@@ -200,7 +189,8 @@ func (p *Proxy) Close() error {
 	p.mu.Unlock()
 	err := p.ln.Close()
 	p.ResetAll()
-	p.run.Wait()
+	p.run.Wait() // the accept loop, and the handle it may be inside
+	p.Quiesce()
 	return err
 }
 
@@ -257,15 +247,8 @@ func (p *Proxy) handle(c net.Conn) {
 	n := int(p.conn.Add(1))
 	cs := &sink{c: c}
 	ss := &sink{c: s}
-	if !p.spawn(false, func() { p.pump(n, "c2s", c, ss, c, s) }) {
-		rst(c)
-		rst(s)
-		return
-	}
-	if !p.spawn(false, func() { p.pump(n, "s2c", s, cs, c, s) }) {
-		rst(c)
-		rst(s)
-	}
+	go p.pump(n, "c2s", c, ss, c, s)
+	go p.pump(n, "s2c", s, cs, c, s)
 }
 
 // sink serialises whole-record writes to one socket.
@@ -409,7 +392,7 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 		dup := pick(f.Dup)
 		reorder := pick(f.Reorder)
 		delay := pick(f.Delay)
-		send := func() error {
+		send := func(rng *rand.Rand) error {
 			if frag {
 				return dst.writeFragments(payload, rng)
 			}
@@ -425,7 +408,7 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 		if dup {
 			p.note(conn, dir, rec, "dup", size)
 			d := sleepFor()
-			p.spawn(true, func() {
+			p.later(func() {
 				time.Sleep(d)
 				_ = dst.write(frame(payload))
 			})
@@ -436,17 +419,13 @@ func (p *Proxy) pump(conn int, dir string, src net.Conn, dst *sink, a, b net.Con
 			// rand.Rand is not safe for concurrent use: the late send gets its
 			// own generator, drawn from this one while still on the pump goroutine.
 			late := rand.New(rand.NewPCG(rng.Uint64(), rng.Uint64()))
-			p.spawn(true, func() {
+			p.later(func() {
 				time.Sleep(d)
-				if frag {
-					_ = dst.writeFragments(payload, late)
-					return
-				}
-				_ = dst.write(frame(payload))
+				_ = send(late)
 			})
 			continue
 		}
-		if err := send(); err != nil {
+		if err := send(rng); err != nil {
 			return
 		}
 	}
