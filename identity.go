@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"encoding/binary"
-	"sync"
 
 	filesystem "github.com/go-filesystems/interface"
 )
@@ -25,7 +24,7 @@ import (
 //     as given: it is the one source that knows a true generation (ext2/3/4
 //     keep one in the inode).
 //  2. Any other driver gets the generation this server keeps itself, per path
-//     (see [genTable]), which a CREATE, REMOVE, RMDIR, SYMLINK, LINK or a
+//     per export (see gentable.go), which a CREATE, REMOVE, RMDIR, SYMLINK, LINK or a
 //     RENAME over the path replaces. The birth time of
 //     [filesystem.TimesReader], when the driver reports one, is mixed in, so
 //     a change made behind the server's back that moves the birth time is
@@ -119,6 +118,8 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 		return mkObjID(ino, 0)
 	}
 	g := s.handles.gens.get(e.id, path)
+	// A Times that failed is refused by attrFor, never reaching here, so the
+	// birth time is either always mixed in for this driver or never.
 	if haveFT {
 		if t, ok := ft.Btime.Get(); ok {
 			g ^= uint64(t.UnixNano()) * 0x9E3779B97F4A7C15
@@ -147,115 +148,4 @@ func (s *Server) attrOf(e *export, path string, want objID) (fattr, Status) {
 		return fattr{}, StatusStale
 	}
 	return a, StatusOK
-}
-
-// maxGens bounds the generation table: one million paths, the same bound as
-// the handle table (see maxHandles), at roughly the length of a path plus 40
-// bytes each. Far past any directory tree a client works in at once.
-const maxGens = 1 << 20
-
-// genKey names one path of one export: the whole path, never a hash of it, so
-// two paths never share a generation.
-type genKey struct {
-	export uint64
-	path   string
-}
-
-// genTable is the server's own object generation, kept per path.
-//
-// The generation of a path is dropped whenever the server itself creates,
-// removes or renames something at it (see forget and move), and a path with
-// no entry draws a value never given before, so a handle minted before the
-// change no longer matches. Every value drawn is unique within the Server and
-// offset by a salt that is random per Server, so:
-//
-//   - a handle fails closed after a restart: the new Server's salt differs;
-//   - it cannot see a change made behind the server's back, through another
-//     protocol or the host, except by the birth time mixed in by objectOf:
-//     with no identity from the driver there is nothing else to compare,
-//     which is why a driver should implement [Identifier].
-//
-// The table holds at most max entries. At the bound one entry, chosen at
-// random, is dropped to make room: the object it described answers
-// NFS3ERR_STALE (its next lookup draws a fresh value) and no other handle is
-// touched. An entry is never reused for another path, so eviction can make a
-// handle stale but never make it name the wrong object. The map is allocated
-// on first use, so a driver with identity never pays for it.
-type genTable struct {
-	mu   sync.Mutex
-	salt uint64
-	seq  uint64
-	max  int
-	m    map[genKey]uint64
-}
-
-func (t *genTable) init(salt uint64) {
-	t.salt = salt
-	t.max = maxGens
-}
-
-// get returns the generation of a path, as it goes into an object id.
-func (t *genTable) get(export uint64, path string) uint64 {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	k := genKey{export, path}
-	v, ok := t.m[k]
-	if !ok {
-		if t.m == nil {
-			t.m = make(map[genKey]uint64)
-		}
-		for len(t.m) >= t.max {
-			for victim := range t.m {
-				delete(t.m, victim)
-				break
-			}
-		}
-		t.seq++
-		v = t.seq
-		t.m[k] = v
-	}
-	return t.salt + v
-}
-
-// forget drops the generation of a path: the next object seen there gets a
-// value no object has had.
-func (t *genTable) forget(export uint64, path string) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	delete(t.m, genKey{export, path})
-}
-
-// move follows an object across a RENAME of from to to: what was at to is
-// gone, and the generation of the moved object (of everything under it when
-// dir) goes with it, so its handles stay valid; from is left with none.
-func (t *genTable) move(export uint64, from, to string, dir bool) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if !dir {
-		v, ok := t.m[genKey{export, from}]
-		delete(t.m, genKey{export, to})
-		delete(t.m, genKey{export, from})
-		if ok {
-			t.m[genKey{export, to}] = v
-		}
-		return
-	}
-	type moved struct {
-		path string
-		v    uint64
-	}
-	var carry []moved
-	for k, v := range t.m {
-		switch {
-		case k.export != export:
-		case within(k.path, to):
-			delete(t.m, k)
-		case within(k.path, from):
-			carry = append(carry, moved{k.path, v})
-			delete(t.m, k)
-		}
-	}
-	for _, c := range carry {
-		t.m[genKey{export, to + c.path[len(from):]}] = c.v
-	}
 }

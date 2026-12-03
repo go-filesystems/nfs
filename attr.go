@@ -129,10 +129,19 @@ func (s *Server) attrFromStat(e *export, path string, st filesystem.Stat) (fattr
 	var ft filesystem.FileTimes
 	haveFT := false
 	if tr, hasTimes := e.fs.(filesystem.TimesReader); hasTimes {
-		if t, err := tr.Times(path); err == nil {
-			ft, haveFT = t, true
-			a.setTimes(ft, s.start)
+		t, err := tr.Times(path)
+		if err != nil {
+			t, err = tr.Times(path) // once more: a transient failure is not an answer
 		}
+		if err != nil {
+			// The birth time is part of the object id. An id computed without
+			// it would differ from the one a handle carries and turn a live
+			// object STALE, or worse, differ between two reads of one object.
+			// The client retries a JUKEBOX; it never sees a different id.
+			return fattr{}, statusFor(err, StatusJukebox)
+		}
+		ft, haveFT = t, true
+		a.setTimes(ft, s.start)
 	}
 	if !haveFT {
 		if t, ok := st.(TimeStat); ok {

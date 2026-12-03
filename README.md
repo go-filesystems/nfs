@@ -141,22 +141,27 @@ is documented rather than merely implemented. A handle is 60 bytes:
 - **Where the object id comes from.** A driver that implements
   `nfs.Identifier` (`Identity(path) (ino, gen uint64, ok bool)`) supplies it,
   as given. Otherwise the object id is a generation the server keeps itself
-  per path (a fresh value, never reused, drawn on first sight and dropped on
-  every CREATE, MKDIR, SYMLINK, LINK, REMOVE, RMDIR and RENAME-over the server
-  performs; a RENAME moves it with the object), with the birth time of
+  per path, per export (a base value derived from the path, replaced by a
+  fresh, never reused value on every CREATE, MKDIR, SYMLINK, LINK, REMOVE,
+  RMDIR and RENAME-over the server performs; a RENAME moves it with the object,
+  at a cost bounded by the renamed subtree), with the birth time of
   `filesystem.TimesReader` mixed in when the driver reports one. The inode is
   part of the id only when the driver declares it stable by implementing
   `nfs.InodeStability`: a FAT32 or exFAT inode is the first cluster, which
   changes when an empty file gets its first data, so those drivers are treated
-  as unstable. The generation table is bounded (2²⁰ paths); at the bound one
-  entry is dropped at random, which can only make a handle stale, never make it
-  name another object.
+  as unstable. Only mutations store anything: reading never inserts. The table
+  is bounded per export (2¹⁸ entries); at the bound that export's generation
+  epoch advances, so every handle of that export goes stale (fails closed) and
+  no other export is touched. A `Times` failure (retried once) is answered
+  `NFS3ERR_JUKEBOX`, never with an id computed without the birth time.
 - **What the server cannot see.** Without an `Identifier`, a change made
   behind the server's back, through another protocol or on the host, is seen
   only through the birth time, when the driver has one. A driver that can
-  implement `Identifier` should. Handles of such a driver go stale across a
-  server restart (the new `Server` has another generation), except the export
-  root, whose identity is fixed.
+  implement `Identifier` should. Only drivers that implement `Identifier` keep
+  their handles across a server restart (the local-directory driver osfs does,
+  from the release that adds it). Every other driver fails closed: its handles
+  go stale (the new `Server` has another generation), except the export root,
+  whose identity is fixed.
 - **Hard links.** Each name of a hard-linked file has its own handle. Removing
   one name makes that name's handle stale; the other names keep theirs.
 - **Concurrency.** RENAME runs exclusively and every other procedure shares a

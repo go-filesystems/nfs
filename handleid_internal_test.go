@@ -140,79 +140,120 @@ func TestRenameMovesOnlyTheObjectItself(t *testing.T) {
 	}
 }
 
-// TestGenTableKeepsEveryPathApart: generations are keyed by the whole path, so
-// no number of distinct paths below the bound shares one, and a path's value
-// moves with its object.
-func TestGenTableKeepsEveryPathApart(t *testing.T) {
+// TestGenTableReadsStoreNothing: reading a path adds no entry, so a walk of
+// any size costs no memory and changes no generation; every unchanged path of
+// an export shares its base, which differs between exports.
+func TestGenTableReadsStoreNothing(t *testing.T) {
 	s := idTestStore(t)
 	g := &s.gens
-	seen := make(map[uint64]string)
-	for i := range 200000 {
-		p := "/d/" + string(rune('a'+i%26)) + "/" + strconv.Itoa(i)
-		v := g.get(1, p)
-		if o, dup := seen[v]; dup {
-			t.Fatalf("%s and %s share generation %d", p, o, v)
+	first := g.get(1, "/a")
+	for i := range 100000 {
+		if g.get(1, "/d/"+strconv.Itoa(i)) != first {
+			t.Fatal("an unchanged path left the export's base")
 		}
-		seen[v] = p
 	}
-	if g.get(1, "/d/a/0") != g.get(1, "/d/a/0") {
-		t.Fatal("a path's generation is not stable")
+	if len(g.ex) != 0 {
+		t.Fatal("a read allocated a table")
 	}
-	if g.get(1, "/x") == g.get(2, "/x") {
-		t.Fatal("two exports share a path's generation")
+	if g.get(2, "/a") == first {
+		t.Fatal("two exports share a base")
 	}
-	// A file's value follows it; what it replaces is gone; the old name starts over.
-	a, b := g.get(1, "/a"), g.get(1, "/b")
-	g.move(1, "/a", "/b", false)
-	if g.get(1, "/b") != a || a == b {
-		t.Fatal("the moved file lost its generation or took the replaced file's")
+}
+
+// TestGenTableMutationsAreAliasSafe: a server mutation gives the path a value
+// no earlier object had, a file's value follows it through a RENAME, what it
+// replaces is gone, and a directory takes its subtree.
+func TestGenTableMutationsAreAliasSafe(t *testing.T) {
+	s := idTestStore(t)
+	g := &s.gens
+	base := g.get(1, "/a")
+	g.forget(1, "/a")
+	a := g.get(1, "/a")
+	if a == base || a&genTop != 0 {
+		t.Fatal("a mutated path did not draw a fresh value")
 	}
+	g.forget(1, "/a")
 	if g.get(1, "/a") == a {
-		t.Fatal("the vacated path kept the mover's generation")
+		t.Fatal("a second mutation drew the same value")
 	}
-	// A directory takes everything below it; the destination subtree is replaced.
+	// A file keeps its value through a RENAME onto another path; the old name starts over.
+	g.forget(1, "/m")
+	m := g.get(1, "/m")
+	g.move(1, "/m", "/n", false)
+	if g.get(1, "/n") != m || g.get(1, "/m") == m {
+		t.Fatal("the moved file lost its value or the vacated path kept it")
+	}
+	// A mover that holds the base moves it onto a path that held another value.
+	g.forget(1, "/victim")
+	g.move(1, "/plain", "/victim", false)
+	if g.get(1, "/victim") != base || g.get(1, "/plain") == base {
+		t.Fatal("the plain mover did not arrive with the base, or left it behind")
+	}
+	// A directory takes the stored paths below it; the target's subtree is replaced.
+	g.forget(1, "/d1/x")
+	g.forget(1, "/d2/y")
 	x, y := g.get(1, "/d1/x"), g.get(1, "/d2/y")
 	g.move(1, "/d1", "/d2", true)
 	if g.get(1, "/d2/x") != x || g.get(1, "/d2/y") == y || g.get(1, "/d1/x") == x {
 		t.Fatal("a directory rename did not carry its subtree and replace the target's")
 	}
-	g.forget(1, "/d2/x")
-	if g.get(1, "/d2/x") == x {
-		t.Fatal("a forgotten path kept its generation")
+}
+
+// TestGenTableDirRenameWorkIsTheSubtree: a directory RENAME looks at the
+// entries below the two paths, never at the rest of the table.
+func TestGenTableDirRenameWorkIsTheSubtree(t *testing.T) {
+	s := idTestStore(t)
+	g := &s.gens
+	for i := range 5000 {
+		g.forget(1, "/other/"+strconv.Itoa(i))
+	}
+	for i := range 3 {
+		g.forget(1, "/d/"+strconv.Itoa(i))
+	}
+	before := g.visited
+	g.move(1, "/d", "/e", true)
+	if got := g.visited - before; got != 3 {
+		t.Fatalf("a rename of a 3-entry directory looked at %d entries, want 3", got)
+	}
+	if g.get(1, "/e/2") == g.get(1, "/d/2") {
+		t.Fatal("the subtree did not move")
 	}
 }
 
-// TestGenTableBoundFailsClosed: at the bound one entry is dropped to make
-// room, its handle goes stale, and a value is never given twice, so eviction
-// cannot make a handle name another object.
-func TestGenTableBoundFailsClosed(t *testing.T) {
+// TestGenTableBoundFailsTheExportClosed: at the bound the export's epoch moves,
+// so every generation of THAT export changes, and another export keeps its own.
+func TestGenTableBoundFailsTheExportClosed(t *testing.T) {
 	s := idTestStore(t)
 	g := &s.gens
 	g.max = 8
-	first := make(map[string]uint64)
+	g.forget(2, "/keep")
+	keep := g.get(2, "/keep")
+	var firsts [8]uint64
 	for i := range 8 {
 		p := "/p" + strconv.Itoa(i)
-		first[p] = g.get(1, p)
+		g.forget(1, p)
+		firsts[i] = g.get(1, p)
 	}
-	g.get(1, "/extra")
-	if len(g.m) != 8 {
-		t.Fatalf("table holds %d entries, want the bound 8", len(g.m))
-	}
-	// Read the table directly: a get of the evicted path would evict another.
-	gone := ""
-	for p, v := range first {
-		if g.salt+g.m[genKey{1, p}] != v {
-			if gone != "" {
-				t.Fatalf("both %s and %s lost their generation, want only the one evicted", gone, p)
-			}
-			gone = p
+	untouched := g.get(1, "/never")
+	g.forget(1, "/extra")
+	for i := range 8 {
+		if g.get(1, "/p"+strconv.Itoa(i)) == firsts[i] {
+			t.Fatalf("/p%d kept its generation across the bound", i)
 		}
 	}
-	if gone == "" {
-		t.Fatal("no entry was evicted")
+	if g.get(1, "/never") == untouched {
+		t.Fatal("the export's base did not move at the bound")
 	}
-	if g.get(1, gone) == first[gone] {
-		t.Fatal("the evicted path came back with its old generation")
+	if g.get(2, "/keep") != keep {
+		t.Fatal("another export's generation moved")
+	}
+	// A rename at the bound fails closed too, and leaves the table well formed.
+	for i := range 8 {
+		g.forget(1, "/q"+strconv.Itoa(i))
+	}
+	g.move(1, "/q0", "/q9", false)
+	if len(g.ex[1].m) > g.max {
+		t.Fatal("the table outgrew its bound")
 	}
 }
 

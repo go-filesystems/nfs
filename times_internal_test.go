@@ -99,7 +99,9 @@ func TestAttrUsesTimesReader(t *testing.T) {
 	}
 }
 
-func TestAttrTimesErrorFallsBack(t *testing.T) {
+// A Times that keeps failing is refused with JUKEBOX: the birth time is part
+// of the object id, so an answer without it would carry another id.
+func TestAttrTimesErrorIsRefused(t *testing.T) {
 	s, err := New()
 	if err != nil {
 		t.Fatal(err)
@@ -107,8 +109,50 @@ func TestAttrTimesErrorFallsBack(t *testing.T) {
 	if err := s.Export("/", tfs{err: errors.New("boom")}); err != nil {
 		t.Fatal(err)
 	}
-	a, st := s.attrFor(s.byPath["/"], "/f")
-	if st != StatusOK || a.mtime != s.start {
-		t.Fatalf("attr = %+v, %v; want the server's start time", a, st)
+	if _, st := s.attrFor(s.byPath["/"], "/f"); st != StatusJukebox {
+		t.Fatalf("status = %v, want %v", st, StatusJukebox)
+	}
+}
+
+// flakyTimes fails its first Times call and answers afterwards.
+type flakyTimes struct {
+	tfs
+	fail *int
+}
+
+func (f flakyTimes) Times(p string) (filesystem.FileTimes, error) {
+	if *f.fail > 0 {
+		*f.fail--
+		return filesystem.FileTimes{}, errors.New("transient")
+	}
+	return f.ft, nil
+}
+
+// A transient Times failure never changes the object id: it is retried, and
+// when the retry fails too the answer is an error, not an id without the
+// birth time.
+func TestAttrTransientTimesFailureKeepsTheID(t *testing.T) {
+	ft := filesystem.FileTimes{Btime: filesystem.NewTimestamp(time.Unix(77, 0), time.Second)}
+	fail := 0
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Export("/", flakyTimes{tfs{ft: ft}, &fail}); err != nil {
+		t.Fatal(err)
+	}
+	e := s.byPath["/"]
+	steady, st := s.attrFor(e, "/f")
+	if st != StatusOK {
+		t.Fatal(st)
+	}
+	fail = 1
+	got, st := s.attrFor(e, "/f")
+	if st != StatusOK || got.obj != steady.obj {
+		t.Fatalf("after one failure: %v, obj changed=%v", st, got.obj != steady.obj)
+	}
+	fail = 2
+	if a, st := s.attrFor(e, "/f"); st == StatusOK || a.obj != (objID{}) {
+		t.Fatalf("after two failures: %v with an id", st)
 	}
 }

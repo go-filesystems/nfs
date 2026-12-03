@@ -220,8 +220,8 @@ type handleStore struct {
 	byPath map[handleKey][]*list.Element
 	lru    *list.List
 
-	// gens is the per-path generation of drivers that give no object identity;
-	// see identity.go.
+	// gens is the per-export generation of drivers that give no object
+	// identity; see gentable.go.
 	gens genTable
 }
 
