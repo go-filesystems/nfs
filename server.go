@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -477,6 +478,25 @@ var substringStatus = []struct {
 	{"too many", StatusMLink},
 }
 
+// errorText is the text of err without the name a client chose: a path error
+// or a link error carries that name in its text, so only the error inside it
+// is matched. A name such as "no such file" must not turn an I/O error into
+// NOENT.
+func errorText(err error) string {
+	for {
+		var pe *fs.PathError
+		var le *os.LinkError
+		switch {
+		case errors.As(err, &pe):
+			err = pe.Err
+		case errors.As(err, &le):
+			err = le.Err
+		default:
+			return err.Error()
+		}
+	}
+}
+
 // statusFor maps a driver error to an nfsstat3, using fallback when nothing
 // matches.
 func statusFor(err error, fallback Status) Status {
@@ -499,7 +519,7 @@ func statusFor(err error, fallback Status) Status {
 	case errors.Is(err, errNoSpace):
 		return StatusNoSpc
 	}
-	low := strings.ToLower(err.Error())
+	low := strings.ToLower(errorText(err))
 	for _, m := range substringStatus {
 		if strings.Contains(low, m.frag) {
 			return m.status
