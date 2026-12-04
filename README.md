@@ -157,11 +157,16 @@ is documented rather than merely implemented. A handle is 60 bytes:
   walking the export is answered `NFS3ERR_JUKEBOX` (not `NFS3ERR_STALE`) while
   an entry cannot be read inside its window, and the walk is repeated at the
   next call; a walk that read every entry and found nothing answers
-  `NFS3ERR_STALE`. A walk that found nothing but met an entry already
-  answering `NFS3ERR_IO` answers `NFS3ERR_IO`, never `NFS3ERR_STALE` (the
-  object may be that entry, and STALE makes the client drop a live handle);
-  either way the next walk waits for the rate-limit interval, and a call
-  inside it gets the same answer. Limitation: a backing
+  `NFS3ERR_STALE`. Only `NFS3ERR_OK` and `NFS3ERR_NOENT` count as an entry
+  read: a walk that found nothing but met anything else (an entry or a
+  directory listing answering I/O, `NFS3ERR_ACCES`, or an unknown error)
+  answers `NFS3ERR_IO`, never `NFS3ERR_STALE` (the object may be that entry,
+  and STALE makes the client drop a live handle); either way the next walk
+  waits for the rate-limit interval, and a call inside it gets the same
+  answer. Descriptor exhaustion (`EMFILE`, `ENFILE`) is `NFS3ERR_JUKEBOX`,
+  not a link count. Residual limitation: an entry or directory that stays
+  unreadable for ever means a handle whose object is gone never reaches
+  `NFS3ERR_STALE` and keeps answering `NFS3ERR_IO`. Another limitation: a backing
   filesystem on the network that relays `EPERM` or `EINVAL` for a failure of
   the moment is read as "this object has no identity" and its objects take the
   fallback id below, so an object could change id when the failure clears. A

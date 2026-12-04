@@ -531,10 +531,24 @@ func (s *handleStore) fileID(export uint64, path string) uint64 {
 
 // unreadNow reports an attribute status that says the entry could not be read
 // right now and is worth retrying: JUKEBOX. An entry that answers IO has failed
-// for longer than [transientWindow]: it is known damaged, so a walk counts it as
-// read (it is not retried for ever) and does not let it hold every other handle
-// in JUKEBOX, or make every miss cost a new walk.
+// for longer than [transientWindow]: it is not retried for ever (the walk ends
+// in IO, rate-limited by rediscoverInterval) and it does not hold every other
+// handle in JUKEBOX. It is never counted as read.
 func unreadNow(st Status) bool { return st == StatusJukebox }
+
+// unread records what a walk learned from a status other than OK. ONLY OK and
+// NOENT mean the entry was read: JUKEBOX is unread right now (retry), and every
+// other outcome (IO, ACCES, a listing failure, anything unknown) leaves the
+// entry unread, so that a live handle behind it is never answered STALE.
+func unread(st Status, transient, damaged *bool) {
+	switch {
+	case st == StatusOK || st == StatusNoEnt:
+	case unreadNow(st):
+		*transient = true
+	default:
+		*damaged = true
+	}
+}
 
 // rediscoverInterval bounds how often unknown handles may cost a walk of one
 // export. One walk records every path that exists, so a second walk soon
@@ -563,12 +577,14 @@ const rediscoverInterval = 10 * time.Second
 // The answer is StatusOK with the path; StatusStale when a walk that read every
 // entry found nothing; StatusJukebox when an entry could not be read right now
 // (a transient identity error), in which case nothing is concluded and the walk
-// is not counted against rediscoverInterval, so the retry walks again. An entry
-// that has stayed unreadable past [transientWindow] answers IO to its own
-// callers and is counted as read by a walk: once every other entry was read, a
-// handle found nowhere is STALE (rate-limited by rediscoverInterval), so a
-// deleted file never answers IO for ever and a damaged directory never costs a
-// walk per miss.
+// is not counted against rediscoverInterval, so the retry walks again.
+//
+// One rule decides it, in [unread]: only OK and NOENT mean an entry (or a
+// directory listing) was read. Anything else (IO, ACCES, MLINK, a failed
+// listing, an unknown status) leaves a handle that may name it unproven, so the
+// verdict is IO, never STALE, and rediscoverInterval rate-limits the next walk.
+// The residual is documented: an entry that stays unreadable for ever means a
+// gone handle never reaches STALE.
 func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	// Callers must NOT hold fsmu: it is not re-entrant (see fhArg).
 	s.fsmu.Lock()
@@ -592,10 +608,8 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	damaged := false
 	if a, st := s.attrFor(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
 		found = "/"
-	} else if unreadNow(st) {
-		transient = true
-	} else if st == StatusIO {
-		damaged = true
+	} else {
+		unread(st, &transient, &damaged)
 	}
 	// verdict is the answer for a walk that ends here.
 	verdict := func() (string, Status) {
@@ -625,6 +639,7 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 		queue = queue[1:]
 		names, st := s.listDir(e, dir)
 		if st != StatusOK {
+			unread(st, &transient, &damaged)
 			continue
 		}
 		for _, n := range names {
@@ -640,11 +655,7 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			}
 			a, st := s.attrFor(e, full)
 			if st != StatusOK {
-				if unreadNow(st) {
-					transient = true
-				} else if st == StatusIO {
-					damaged = true
-				}
+				unread(st, &transient, &damaged)
 				continue
 			}
 			if s.handles.learn(e.id, full, a.obj) == id {

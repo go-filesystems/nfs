@@ -12,3 +12,10 @@ var (
 	errQuota   error = syscall.EDQUOT
 	errNoSpace error = syscall.ENOSPC
 )
+
+// The two errnos of descriptor exhaustion, per process and per system: a
+// condition of the moment, never a statement about the object.
+var (
+	errProcFiles error = syscall.EMFILE
+	errSysFiles  error = syscall.ENFILE
+)

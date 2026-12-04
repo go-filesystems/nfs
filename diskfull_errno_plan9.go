@@ -8,4 +8,7 @@ import "errors"
 var (
 	errQuota   = errors.New("nfs: no errno EDQUOT on plan9")
 	errNoSpace = errors.New("nfs: no errno ENOSPC on plan9")
+
+	errProcFiles = errors.New("nfs: no errno EMFILE on plan9")
+	errSysFiles  = errors.New("nfs: no errno ENFILE on plan9")
 )

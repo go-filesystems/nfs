@@ -475,7 +475,7 @@ var substringStatus = []struct {
 	{"read-only", StatusROFS},
 	{"already exists", StatusExist},
 	{"no space", StatusNoSpc},
-	{"too many", StatusMLink},
+	{"too many links", StatusMLink},
 }
 
 // errorText is the text of err without the name a client chose: a path error
@@ -518,6 +518,11 @@ func statusFor(err error, fallback Status) Status {
 		return StatusDQuot
 	case errors.Is(err, errNoSpace):
 		return StatusNoSpc
+	case errors.Is(err, errProcFiles), errors.Is(err, errSysFiles):
+		// Descriptor exhaustion is a condition of the moment: RFC 1813 gives
+		// JUKEBOX for "try again later", and no table below may turn the words
+		// "too many open files" into a link count.
+		return StatusJukebox
 	}
 	low := strings.ToLower(errorText(err))
 	for _, m := range substringStatus {
