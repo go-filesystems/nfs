@@ -251,7 +251,16 @@ func TestDispatcherBoundsEveryJukebox(t *testing.T) {
 		t.Fatalf("no handle: %v", got)
 	}
 	garbage := s.jukeboxBounded(func(*rpc.Call) rpc.Status { return rpc.StatusGarbageArgs })
-	if got := garbage(&rpc.Call{Args: xdr.NewDecoder(nil), Res: xdr.NewEncoder(nil)}); got != rpc.StatusGarbageArgs {
+	got := rpc.StatusSuccess
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("a failed call with no reply made the wrapper panic: %v", r)
+			}
+		}()
+		got = garbage(&rpc.Call{Args: xdr.NewDecoder(nil), Res: xdr.NewEncoder(nil)})
+	}()
+	if got != rpc.StatusGarbageArgs {
 		t.Fatalf("garbage args: %v", got)
 	}
 }
