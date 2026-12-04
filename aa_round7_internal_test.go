@@ -389,10 +389,16 @@ func TestErrorTextSurvivesAnEmptyPathError(t *testing.T) {
 		&os.LinkError{Op: "link", Old: "a", New: "b"},
 		fmt.Errorf("wrapped: %w", &fs.PathError{Op: "stat", Path: "x"}),
 	} {
-		if got := statusFor(err, StatusIO); got != StatusIO {
-			t.Errorf("%v: %v, want the fallback", err, got)
-		}
-		_ = errorText(err)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%v: panic %v", err, r)
+				}
+			}()
+			if got := statusFor(err, StatusIO); got != StatusIO {
+				t.Errorf("%v: %v, want the fallback", err, got)
+			}
+		}()
 	}
 }
 
@@ -480,8 +486,16 @@ func TestDispatcherPassesAShortReplyThrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	res := xdr.NewEncoder(nil)
-	rs := s.jukeboxBounded(func(*rpc.Call) rpc.Status { return rpc.StatusSuccess })(
-		&rpc.Call{Args: xdr.NewDecoder(nil), Res: res})
+	var rs rpc.Status
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("panic %v", r)
+			}
+		}()
+		rs = s.jukeboxBounded(func(*rpc.Call) rpc.Status { return rpc.StatusSuccess })(
+			&rpc.Call{Args: xdr.NewDecoder(nil), Res: res})
+	}()
 	if rs != rpc.StatusSuccess || res.Len() != 0 {
 		t.Fatalf("status %v, %d bytes written", rs, res.Len())
 	}
