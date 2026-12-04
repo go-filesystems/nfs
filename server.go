@@ -78,6 +78,9 @@ type export struct {
 // The zero value is not usable; call [New].
 type Server struct {
 	handles *handleStore
+	// transient tracks how long each object has been failing to give an
+	// identity. See [transientWindow].
+	transient transients
 	// start is the timestamp reported for every file's atime/mtime/ctime
 	// until a driver can report real ones. See [attrFor].
 	start uint32

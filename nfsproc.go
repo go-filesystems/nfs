@@ -142,9 +142,9 @@ func (s *Server) fhArg(c *rpc.Call) (e *export, path string, obj objID, st Statu
 		return nil, "", objID{}, StatusAccess, false
 	}
 	if stale {
-		path, found := s.rediscover(e, idOf(h))
-		if !found {
-			return nil, "", objID{}, StatusStale, false
+		path, rst := s.rediscoverSt(e, idOf(h))
+		if rst != StatusOK {
+			return nil, "", objID{}, rst, false
 		}
 		k.path = path
 	}

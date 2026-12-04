@@ -1,0 +1,174 @@
+package nfs
+
+import (
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/go-filesystems/nfs/rpc"
+	"github.com/go-filesystems/nfs/xdr"
+)
+
+// rediscover is rediscoverSt reduced to found or not, for the walk tests.
+func (s *Server) rediscover(e *export, id handleID) (string, bool) {
+	p, st := s.rediscoverSt(e, id)
+	return p, st == StatusOK
+}
+
+// flakyTreeFS is treeFS whose Identity fails transiently while *fail is set.
+type flakyTreeFS struct {
+	treeFS
+	fail *bool
+}
+
+func (f flakyTreeFS) Identity(p string) (uint64, uint64, error) {
+	if *f.fail {
+		return 0, 0, errors.New("too many open files")
+	}
+	return f.treeFS.Identity(p)
+}
+
+// After a restart every handle is resolved by a walk. A walk that meets a
+// transient Identity error has read nothing it can conclude from: it answers
+// JUKEBOX, never STALE, and it does not use up the walk the retry needs.
+func TestReview4RediscoverDuringTransientIsStale(t *testing.T) {
+	fail := false
+	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
+	b, e, id := twinOf(t, fs, "/a/f")
+	fail = true
+	if _, st := b.rediscoverSt(e, id); st != StatusJukebox {
+		t.Fatalf("during the transient error: %v, want JUKEBOX", st)
+	}
+	fail = false
+	if p, st := b.rediscoverSt(e, id); st != StatusOK || p != "/a/f" {
+		t.Errorf("right after it: %q %v, want /a/f OK", p, st)
+	}
+}
+
+// A walk that completes with no transient error and finds nothing is STALE,
+// and is then not repeated for rediscoverInterval.
+func TestRediscoverCompleteWalkIsStale(t *testing.T) {
+	fail := false
+	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
+	b, e, _ := twinOf(t, fs, "/a/f")
+	var nobody handleID
+	if _, st := b.rediscoverSt(e, nobody); st != StatusStale {
+		t.Errorf("a walk that read everything and found nothing: %v, want STALE", st)
+	}
+}
+
+// createReply must not mint the handle of the new object from a failed
+// attribute read: its object id is zero, and the handle would be STALE for ever.
+// CREATE, MKDIR and SYMLINK all end in it.
+func TestCreateReplyWithATransientIdentityHasNoHandle(t *testing.T) {
+	s, e, ierr := scriptedServer(t)
+	*ierr = errors.New("too many open files")
+	c := &rpc.Call{Res: xdr.NewEncoder(nil)}
+	s.createReply(c, e, "/", "/new", fattr{}, false)
+	*ierr = nil
+	d := xdr.NewDecoder(c.Res.Bytes())
+	if st, _ := d.Uint32(); Status(st) != StatusOK {
+		t.Fatalf("status %v, want OK (the object was made)", Status(st))
+	}
+	if follows, _ := d.Bool(); follows {
+		t.Error("a handle follows although the identity could not be read")
+	}
+	if attrs, _ := d.Bool(); attrs {
+		t.Error("post-op attributes follow although the identity could not be read")
+	}
+}
+
+// And with the identity readable, the handle follows and resolves.
+func TestCreateReplyWithAnIdentityHasAHandle(t *testing.T) {
+	s, e, _ := scriptedServer(t)
+	c := &rpc.Call{Res: xdr.NewEncoder(nil)}
+	s.createReply(c, e, "/", "/new", fattr{}, false)
+	d := xdr.NewDecoder(c.Res.Bytes())
+	_, _ = d.Uint32()
+	if follows, _ := d.Bool(); !follows {
+		t.Fatal("no handle follows")
+	}
+	h, err := d.Opaque()
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, obj, stale, ok := s.handles.Resolve(h)
+	if !ok || stale {
+		t.Fatalf("resolve: ok=%v stale=%v", ok, stale)
+	}
+	if _, st := s.attrOf(e, k.path, obj); st != StatusOK {
+		t.Errorf("the handle CREATE sends: %v, want OK", st)
+	}
+}
+
+func TestTransientWindowIsThirtySeconds(t *testing.T) {
+	if transientWindow != 30*time.Second {
+		t.Errorf("transientWindow = %v", transientWindow)
+	}
+}
+
+// One object that stays transient for longer than the window answers I/O, never
+// STALE and never an identity of the fallback; a recovery starts the window anew.
+func TestTransientIdentityIsBoundedByTheWindow(t *testing.T) {
+	s, e, ierr := scriptedServer(t)
+	now := time.Unix(1_000_000, 0)
+	defer func(old func() time.Time) { transientClock = old }(transientClock)
+	transientClock = func() time.Time { return now }
+	*ierr = errors.New("too many open files")
+	for _, step := range []struct {
+		after time.Duration
+		want  Status
+	}{
+		{0, StatusJukebox},
+		{transientWindow, StatusJukebox},
+		{time.Second, StatusIO},
+		{time.Hour, StatusIO},
+	} {
+		now = now.Add(step.after)
+		if a, st := s.attrFor(e, "/f"); st != step.want || a.obj != (objID{}) {
+			t.Fatalf("after +%v: %v obj %x, want %v and no id", step.after, st, a.obj, step.want)
+		}
+	}
+	// The driver recovers: the real identity, and a later failure starts over.
+	*ierr = nil
+	if _, st := s.attrFor(e, "/f"); st != StatusOK {
+		t.Fatalf("recovered: %v", st)
+	}
+	*ierr = errors.New("too many open files")
+	if _, st := s.attrFor(e, "/f"); st != StatusJukebox {
+		t.Errorf("a new failure after a recovery: %v, want JUKEBOX", st)
+	}
+	// Another object has its own window.
+	if _, st := s.attrFor(e, "/g"); st != StatusJukebox {
+		t.Errorf("another object: %v, want JUKEBOX", st)
+	}
+}
+
+// A rediscovery walk that keeps meeting a transient error is bounded the same way.
+func TestRediscoverTransientIsBoundedByTheWindow(t *testing.T) {
+	fail := false
+	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
+	b, e, id := twinOf(t, fs, "/a/f")
+	now := time.Unix(2_000_000, 0)
+	defer func(old func() time.Time) { transientClock = old }(transientClock)
+	transientClock = func() time.Time { return now }
+	fail = true
+	if _, st := b.rediscoverSt(e, id); st != StatusJukebox {
+		t.Fatalf("first: %v, want JUKEBOX", st)
+	}
+	now = now.Add(transientWindow + time.Second)
+	if _, st := b.rediscoverSt(e, id); st != StatusIO {
+		t.Errorf("past the window: %v, want IO", st)
+	}
+}
+
+// The table of tracked objects is bounded.
+func TestTransientTableIsBounded(t *testing.T) {
+	var tr transients
+	for i := 0; i < 3*transientMax; i++ {
+		tr.failing(1, string(rune('a'+i%26))+string(rune(i)))
+	}
+	if len(tr.since) > transientMax {
+		t.Errorf("%d objects tracked, bound %d", len(tr.since), transientMax)
+	}
+}

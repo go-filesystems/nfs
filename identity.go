@@ -53,7 +53,8 @@ import (
 // this once and says nothing about the object: the server answers
 // NFS3ERR_JUKEBOX and the client asks again, and the server neither answers
 // NFS3ERR_STALE nor makes up an identity of its own, because an identity made
-// up now would differ from the one the object has later. An error satisfying
+// up now would differ from the one the object has later. The retry is bounded
+// by [transientWindow]: past it the answer is NFS3ERR_IO. An error satisfying
 // fs.ErrNotExist is an object that is gone.
 //
 // The pair must be equal for as long as the object lives, across renames and
@@ -125,10 +126,17 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 		i, g, err := id.Identity(path)
 		switch {
 		case err == nil:
+			s.transient.recovered(e.id, path)
 			return mkObjID(i, g), StatusOK
 		case errors.Is(err, fs.ErrNotExist):
 			return objID{}, StatusNoEnt
 		case !errors.Is(err, errors.ErrUnsupported):
+			// JUKEBOX makes the client retry; past the window it is an I/O
+			// error, so one object that never recovers cannot hang a hard
+			// mount for ever.
+			if s.transient.failing(e.id, path) {
+				return objID{}, StatusIO
+			}
 			return objID{}, StatusJukebox
 		}
 	}

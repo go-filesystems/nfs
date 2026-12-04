@@ -448,11 +448,19 @@ func (s *Server) writeAt(e *export, path string, off uint64, data []byte, perm o
 func (s *Server) createReply(c *rpc.Call, e *export, dir, full string, before fattr, beforeOK bool) {
 	na, naSt := s.attrFor(e, full)
 	dirAfter, dirAfterSt := s.attrFor(e, dir)
-	h := s.handles.Handle(e.id, full, na.obj)
 	c.Res.Uint32(uint32(StatusOK))
-	c.Res.Bool(true)
-	c.Res.Opaque(h)
-	encodePostOp(c.Res, na, naSt)
+	if naSt != StatusOK {
+		// The object was made, but its identity could not be read just now
+		// (na.obj is zero): a handle minted from it would be stale for ever.
+		// No handle and no attributes make the client LOOKUP the name, which
+		// answers JUKEBOX or the real handle.
+		c.Res.Bool(false)
+		c.Res.Bool(false)
+	} else {
+		c.Res.Bool(true)
+		c.Res.Opaque(s.handles.Handle(e.id, full, na.obj))
+		encodePostOp(c.Res, na, naSt)
+	}
 	encodeWcc(c.Res, before, beforeOK, dirAfter, dirAfterSt)
 }
 

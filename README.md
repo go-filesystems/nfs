@@ -144,7 +144,16 @@ is documented rather than merely implemented. A handle is 60 bytes:
   driver never gives one for this object, and the fallback below is used, the
   same way every time; any other error is a failure of the moment, answered
   `NFS3ERR_JUKEBOX` (never `NFS3ERR_STALE`, and never an id made up for the
-  occasion). Otherwise the object id is a generation the server keeps itself
+  occasion). The retry is bounded: an object that keeps failing for longer than
+  30 seconds (`transientWindow`) is answered `NFS3ERR_IO` instead, so a hard
+  mount does not wait for ever on one bad object; a successful read starts the
+  window anew. The same holds after a restart: a handle the server must find by
+  walking the export is answered `NFS3ERR_JUKEBOX` (not `NFS3ERR_STALE`) while
+  an entry cannot be read, and the walk is repeated at the next call; only a
+  walk that read every entry and found nothing answers `NFS3ERR_STALE`. A
+  CREATE, MKDIR or SYMLINK whose new object cannot be identified at that moment
+  answers OK with no handle and no attributes, so the client does a LOOKUP.
+  Otherwise the object id is a generation the server keeps itself
   per path, per export (a base value derived from the path, replaced by a
   fresh, never reused value on every CREATE, MKDIR, SYMLINK, LINK, REMOVE,
   RMDIR and RENAME-over the server performs; a RENAME moves it with the object,

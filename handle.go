@@ -529,6 +529,11 @@ func (s *handleStore) fileID(export uint64, path string) uint64 {
 	return 1<<63 | binary.BigEndian.Uint64(id[:8])>>1
 }
 
+// unreadNow reports an attribute status that says the entry could not be read
+// right now: JUKEBOX, or the I/O error a transient failure turns into past
+// [transientWindow]. A walk that met one cannot conclude that a handle is gone.
+func unreadNow(st Status) bool { return st == StatusJukebox || st == StatusIO }
+
 // rediscoverInterval bounds how often unknown handles may cost a walk of one
 // export. One walk records every path that exists, so a second walk soon
 // after can only find what was created behind the server's back since.
@@ -552,23 +557,48 @@ const rediscoverInterval = 10 * time.Second
 // The object id is part of what is looked for: a path whose object is not the
 // one the handle names does not match, so an old handle is not resurrected
 // onto a newer object by a walk either.
-func (s *Server) rediscover(e *export, id handleID) (string, bool) {
+//
+// The answer is StatusOK with the path; StatusStale when a walk that read every
+// entry found nothing; StatusJukebox when an entry could not be read right now
+// (a transient identity error), in which case nothing is concluded and the walk
+// is not counted against rediscoverInterval, so the retry walks again; and
+// StatusIO when that has lasted past [transientWindow].
+func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	// Callers must NOT hold fsmu: it is not re-entrant (see fhArg).
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
 	// A walk that finished while this call waited for the lock may already
 	// have found it.
 	if k, ok := s.handles.lookupID(id); ok && k.export == e.id {
-		return k.path, true
+		return k.path, StatusOK
 	}
 	now := time.Now()
 	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval {
-		return "", false
+		return "", StatusStale
 	}
 	e.lastWalk = now
 	found := ""
+	transient := false
 	if a, st := s.attrFor(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
 		found = "/"
+	} else if unreadNow(st) {
+		transient = true
+	}
+	// verdict is the answer for a walk that ends here.
+	verdict := func() (string, Status) {
+		switch {
+		case found != "":
+			s.transient.recovered(e.id, walkKey)
+			return found, StatusOK
+		case transient:
+			e.lastWalk = time.Time{}
+			if s.transient.failing(e.id, walkKey) {
+				return "", StatusIO
+			}
+			return "", StatusJukebox
+		}
+		s.transient.recovered(e.id, walkKey)
+		return "", StatusStale
 	}
 	queue := []string{"/"}
 	walked := 1
@@ -588,10 +618,13 @@ func (s *Server) rediscover(e *export, id handleID) (string, bool) {
 			// after one table's worth of paths, further learning would only
 			// push out what this walk just recorded.
 			if walked++; walked > s.handles.max {
-				return found, found != ""
+				return verdict()
 			}
 			a, st := s.attrFor(e, full)
 			if st != StatusOK {
+				if unreadNow(st) {
+					transient = true
+				}
 				continue
 			}
 			if s.handles.learn(e.id, full, a.obj) == id {
@@ -602,5 +635,5 @@ func (s *Server) rediscover(e *export, id handleID) (string, bool) {
 			}
 		}
 	}
-	return found, found != ""
+	return verdict()
 }
