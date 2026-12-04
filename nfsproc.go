@@ -5,6 +5,7 @@ import (
 	"errors"
 	"hash/fnv"
 	"io"
+	"strconv"
 
 	"github.com/go-filesystems/inflight"
 	filesystem "github.com/go-filesystems/interface"
@@ -133,13 +134,31 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		if err != nil {
 			return rs
 		}
+		key := callWindowKey(c.Proc, fh, &args)
 		if st == StatusOK {
-			s.transientStat.recovered(0, fhWindowKey(fh))
-		} else if s.transientStat.bound(0, fhWindowKey(fh), st) != st {
+			// Only the same procedure's OK ends the run: a GETATTR that
+			// answers OK on a handle whose READ fails must not reset it.
+			s.transientStat.recovered(0, key)
+		} else if s.transientStat.bound(0, key, st) != st {
 			c.Res.PutUint32At(mark, uint32(StatusIO))
 		}
 		return rs
 	}
+}
+
+// callWindowKey is the window of one call: the procedure, the handle it began
+// with, and, for a procedure that names a child of a directory handle, that
+// name, so another child's first JUKEBOX does not inherit the window of a
+// sibling. args has consumed the handle.
+func callWindowKey(proc uint32, fh []byte, args *xdr.Decoder) string {
+	key := fhWindowKey(fh) + "\x00proc:" + strconv.FormatUint(uint64(proc), 10)
+	switch proc {
+	case procLookup, procCreate, procMkdir, procSymlink, procMknod, procRemove, procRmdir, procRename:
+		if name, err := args.Opaque(); err == nil {
+			key += "\x00name:" + string(name)
+		}
+	}
+	return key
 }
 
 // fhArg decodes a leading fhandle3 and resolves it.
