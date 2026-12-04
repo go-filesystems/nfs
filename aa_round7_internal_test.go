@@ -9,6 +9,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -255,14 +256,42 @@ func TestDispatcherBoundsEveryJukebox(t *testing.T) {
 	}
 }
 
+// sourcesHere decides ONCE whether the package sources sit beside the test
+// binary (go.mod is the witness). An emulated target runs the binary away from
+// them and skips; the native jobs of the same CI read them. When they are here,
+// a missing or unparsable file is a failure, never a skip.
+func sourcesHere(t *testing.T) {
+	t.Helper()
+	if _, err := os.Stat("go.mod"); errors.Is(err, fs.ErrNotExist) {
+		t.Skip("no sources beside the test binary (emulated target)")
+	}
+}
+
+// sourceFiles lists every non-test .go file of the package.
+func sourceFiles(t *testing.T) []string {
+	t.Helper()
+	sourcesHere(t)
+	ents, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range ents {
+		n := e.Name()
+		if !e.IsDir() && strings.HasSuffix(n, ".go") && !strings.HasSuffix(n, "_test.go") {
+			names = append(names, n)
+		}
+	}
+	if len(names) < 10 {
+		t.Fatalf("only %d source files found: %v", len(names), names)
+	}
+	return names
+}
+
 // parse reads one non-test source file of the package.
 func parse(t *testing.T, name string) *ast.File {
 	t.Helper()
-	if _, err := os.Stat(name); errors.Is(err, fs.ErrNotExist) {
-		// An emulated target runs the test binary away from the sources; the
-		// native jobs of the same CI read them.
-		t.Skipf("%s is not beside the test binary", name)
-	}
+	sourcesHere(t)
 	f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 	if err != nil {
 		t.Fatal(err)
@@ -335,18 +364,20 @@ func TestEveryProcedureIsRegisteredThroughTheBound(t *testing.T) {
 // bound, the walk's reading of it, and the producers that hand it to the bound
 // on the same line. A new site elsewhere is a JUKEBOX without a window.
 func TestJukeboxIsProducedOnlyWhereItIsBounded(t *testing.T) {
-	allowed := map[string]bool{
-		"statusFor":      true, // the classifier
-		"bound":          true, // the one window
-		"unreadNow":      true, // the walk's reading of it
-		"attrForWith":    true, // Stat and Times, each through bound
-		"attrFromStat":   true, // the Times read of a Stat in hand, through bound
-		"objectOf":       true, // the identity read, through bound
-		"rediscoverSt":   true, // the walk's own verdict (its entries are bounded)
-		"jukeboxBounded": true,
+	// The number of mentions allowed per function: a second bare
+	// `return StatusJukebox` inside an allowed function changes the count.
+	allowed := map[string]int{
+		"statusFor":      1, // the classifier
+		"bound":          1, // the one window
+		"unreadNow":      1, // the walk's reading of it
+		"attrForWith":    1, // Stat and Times, each through bound
+		"attrFromStat":   1, // the Times read of a Stat in hand, through bound
+		"objectOf":       1, // the identity read, through bound
+		"rediscoverSt":   1, // the walk's own verdict (its entries are bounded)
+		"jukeboxBounded": 1, // the dispatcher wrapper
 	}
-	files := []string{"attr.go", "identity.go", "handle.go", "nfsproc.go", "nfswrite.go", "server.go", "transient.go", "mount.go", "file.go"}
-	for _, name := range files {
+	got := map[string]int{}
+	for _, name := range sourceFiles(t) {
 		f := parse(t, name)
 		for _, d := range f.Decls {
 			fd, ok := d.(*ast.FuncDecl)
@@ -354,11 +385,19 @@ func TestJukeboxIsProducedOnlyWhereItIsBounded(t *testing.T) {
 				continue
 			}
 			ast.Inspect(fd, func(n ast.Node) bool {
-				if id, ok := n.(*ast.Ident); ok && id.Name == "StatusJukebox" && !allowed[fd.Name.Name] {
-					t.Errorf("%s: StatusJukebox in %s, outside the bounded producers", name, fd.Name.Name)
+				if id, ok := n.(*ast.Ident); ok && id.Name == "StatusJukebox" {
+					if _, ok := allowed[fd.Name.Name]; !ok {
+						t.Errorf("%s: StatusJukebox in %s, outside the bounded producers", name, fd.Name.Name)
+					}
+					got[fd.Name.Name]++
 				}
 				return true
 			})
+		}
+	}
+	for fn, want := range allowed {
+		if got[fn] != want {
+			t.Errorf("%s mentions StatusJukebox %d times, want %d: review the new site and its window", fn, got[fn], want)
 		}
 	}
 }
