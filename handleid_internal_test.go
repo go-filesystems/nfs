@@ -308,18 +308,25 @@ func TestObjectOfMixesTheBirthTime(t *testing.T) {
 	at := func(sec int64) filesystem.FileTimes {
 		return filesystem.FileTimes{Btime: filesystem.NewTimestamp(time.Unix(sec, 0), time.Second)}
 	}
-	plain := s.objectOf(e, "/a", 0, filesystem.FileTimes{}, false)
-	if got := s.objectOf(e, "/a", 0, filesystem.FileTimes{}, true); got != plain {
+	objectOf := func(ft filesystem.FileTimes, have bool) objID {
+		o, st := s.objectOf(e, "/a", 0, ft, have)
+		if st != StatusOK {
+			t.Fatalf("objectOf: %v", st)
+		}
+		return o
+	}
+	plain := objectOf(filesystem.FileTimes{}, false)
+	if got := objectOf(filesystem.FileTimes{}, true); got != plain {
 		t.Fatal("times without a birth time changed the id")
 	}
-	one := s.objectOf(e, "/a", 0, at(1), true)
+	one := objectOf(at(1), true)
 	if one == plain {
 		t.Fatal("a birth time did not change the id")
 	}
-	if again := s.objectOf(e, "/a", 0, at(1), true); again != one {
+	if again := objectOf(at(1), true); again != one {
 		t.Fatal("the same birth time gave another id")
 	}
-	if two := s.objectOf(e, "/a", 0, at(2), true); two == one {
+	if two := objectOf(at(2), true); two == one {
 		t.Fatal("another birth time gave the same id")
 	}
 }

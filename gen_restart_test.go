@@ -15,9 +15,9 @@ type durableFS struct {
 	gens map[string]uint64
 }
 
-func (f durableFS) Identity(p string) (uint64, uint64, bool) {
+func (f durableFS) Identity(p string) (uint64, uint64, error) {
 	ino, _, _ := f.treeFS.Identity(p)
-	return ino, f.gens[p] + 1, true
+	return ino, f.gens[p] + 1, nil
 }
 
 func restartTree() map[string][]string {

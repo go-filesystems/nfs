@@ -3,6 +3,7 @@ package nfs_test
 import (
 	"errors"
 	"io"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -47,17 +48,17 @@ var genCounter atomic.Uint64
 // and a Server then keeps a generation of its own per path.
 type idMemFS struct{ *memFS }
 
-func (m idMemFS) Identity(path string) (uint64, uint64, bool) {
+func (m idMemFS) Identity(path string) (uint64, uint64, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	n, ok := m.nodes[path]
 	if !ok {
-		return 0, 0, false
+		return 0, 0, fs.ErrNotExist
 	}
 	if n.gen == 0 {
 		n.gen = genCounter.Add(1)
 	}
-	return n.inode, n.gen, true
+	return n.inode, n.gen, nil
 }
 
 func newMemFS() *memFS {

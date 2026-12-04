@@ -2,6 +2,8 @@ package nfs
 
 import (
 	"encoding/binary"
+	"errors"
+	"io/fs"
 
 	filesystem "github.com/go-filesystems/interface"
 )
@@ -41,16 +43,25 @@ import (
 //
 // ino is the object's inode number (or the nearest thing the format has) and
 // gen its generation: a number that differs whenever the same ino is given to
-// another object, such as ext4's i_generation. ok is false when the driver
-// cannot say for this path, and the server then falls back to the birth time
-// and finally to its own per-path generation.
+// another object, such as ext4's i_generation.
+//
+// The error says why there is no identity, and the two kinds must not be
+// confused. An error satisfying errors.Is(err, [errors.ErrUnsupported]) means
+// the driver never gives one for this filesystem or this kind of object, and
+// the server then falls back to the birth time and finally to its own per-path
+// generation, the same way every time. Any other error means the driver failed
+// this once and says nothing about the object: the server answers
+// NFS3ERR_JUKEBOX and the client asks again, and the server neither answers
+// NFS3ERR_STALE nor makes up an identity of its own, because an identity made
+// up now would differ from the one the object has later. An error satisfying
+// fs.ErrNotExist is an object that is gone.
 //
 // The pair must be equal for as long as the object lives, across renames and
 // writes, and differ between an object and any object created after it was
 // deleted. It is called under the server's filesystem lock, like every other
 // driver call.
 type Identifier interface {
-	Identity(path string) (ino, gen uint64, ok bool)
+	Identity(path string) (ino, gen uint64, err error)
 }
 
 // InodeStability is an optional capability of a [filesystem.Filesystem]: a
@@ -105,17 +116,27 @@ func mkObjID(ino, gen uint64) objID {
 // objectOf derives the identity of the object at path from what an attribute
 // lookup has in hand: its Stat, and its times when the driver gave them. It
 // makes no driver call of its own unless the driver implements [Identifier].
-func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.FileTimes, haveFT bool) objID {
+//
+// A driver that fails to give an identity for a reason other than "never"
+// (see [Identifier]) gets a status and no id: the id is never made up from the
+// fallback then, and the status is never NFS3ERR_STALE.
+func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.FileTimes, haveFT bool) (objID, Status) {
 	if id, ok := e.fs.(Identifier); ok {
-		if i, g, ok := id.Identity(path); ok {
-			return mkObjID(i, g)
+		i, g, err := id.Identity(path)
+		switch {
+		case err == nil:
+			return mkObjID(i, g), StatusOK
+		case errors.Is(err, fs.ErrNotExist):
+			return objID{}, StatusNoEnt
+		case !errors.Is(err, errors.ErrUnsupported):
+			return objID{}, StatusJukebox
 		}
 	}
 	if sb, ok := e.fs.(InodeStability); !ok || !sb.StableInodes() {
 		ino = 0
 	}
 	if path == "/" {
-		return mkObjID(ino, 0)
+		return mkObjID(ino, 0), StatusOK
 	}
 	g := s.handles.gens.get(e.id, path)
 	// A Times that failed is refused by attrFor, never reaching here, so the
@@ -125,7 +146,7 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 			g ^= uint64(t.UnixNano()) * 0x9E3779B97F4A7C15
 		}
 	}
-	return mkObjID(ino, g)
+	return mkObjID(ino, g), StatusOK
 }
 
 // attrOf is attrFor for a path a handle named: the object found there must be

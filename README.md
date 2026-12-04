@@ -139,8 +139,12 @@ is documented rather than merely implemented. A handle is 60 bytes:
   previous 60-byte layout, which carried no object id, is answered
   `NFS3ERR_STALE` so that the client looks the name up again.
 - **Where the object id comes from.** A driver that implements
-  `nfs.Identifier` (`Identity(path) (ino, gen uint64, ok bool)`) supplies it,
-  as given. Otherwise the object id is a generation the server keeps itself
+  `nfs.Identifier` (`Identity(path) (ino, gen uint64, err error)`) supplies it,
+  as given. Its error tells two things apart: `errors.ErrUnsupported` means the
+  driver never gives one for this object, and the fallback below is used, the
+  same way every time; any other error is a failure of the moment, answered
+  `NFS3ERR_JUKEBOX` (never `NFS3ERR_STALE`, and never an id made up for the
+  occasion). Otherwise the object id is a generation the server keeps itself
   per path, per export (a base value derived from the path, replaced by a
   fresh, never reused value on every CREATE, MKDIR, SYMLINK, LINK, REMOVE,
   RMDIR and RENAME-over the server performs; a RENAME moves it with the object,

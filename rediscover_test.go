@@ -63,12 +63,12 @@ func twinOf(t *testing.T, fs filesystem.Filesystem, path string) (*Server, *expo
 // Identity makes treeFS an [Identifier]: an object keeps one identity in every
 // Server holding the handle key, which is what lets a second Server honour the
 // first one's handles.
-func (f treeFS) Identity(p string) (uint64, uint64, bool) {
+func (f treeFS) Identity(p string) (uint64, uint64, error) {
 	var n uint64 = 1
 	for _, c := range []byte(p) {
 		n = n*131 + uint64(c)
 	}
-	return n, 1, true
+	return n, 1, nil
 }
 
 func TestRediscoverBranches(t *testing.T) {

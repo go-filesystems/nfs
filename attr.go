@@ -151,7 +151,11 @@ func (s *Server) attrFromStat(e *export, path string, st filesystem.Stat) (fattr
 	}
 	// The identity of the object, from the Stat and Times just read: it is what
 	// a handle carries and what attrOf compares.
-	a.obj = s.objectOf(e, path, st.Inode(), ft, haveFT)
+	obj, ost := s.objectOf(e, path, st.Inode(), ft, haveFT)
+	if ost != StatusOK {
+		return fattr{}, ost
+	}
+	a.obj = obj
 	return a, StatusOK
 }
 

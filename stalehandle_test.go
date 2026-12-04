@@ -26,7 +26,7 @@ var errNotFound = errors.New("not found")
 // idCap is a capFS that implements nfs.Identifier.
 type idCap struct{ *capFS }
 
-func (m idCap) Identity(path string) (uint64, uint64, bool) {
+func (m idCap) Identity(path string) (uint64, uint64, error) {
 	return idMemFS{m.memFS}.Identity(path)
 }
 
@@ -34,8 +34,8 @@ func (m idCap) Identity(path string) (uint64, uint64, bool) {
 type btimeCap struct{ *capFS }
 
 func (m btimeCap) Times(path string) (filesystem.FileTimes, error) {
-	_, gen, ok := idMemFS{m.memFS}.Identity(path)
-	if !ok {
+	_, gen, err := idMemFS{m.memFS}.Identity(path)
+	if err != nil {
 		return filesystem.FileTimes{}, errNotFound
 	}
 	return filesystem.FileTimes{
