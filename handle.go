@@ -613,6 +613,16 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	}
 	// verdict is the answer for a walk that ends here.
 	verdict := func() (string, Status) {
+		// What the walk read is recorded whatever it returns, so the cached
+		// STALE above exists only after a complete walk: a walk that found its
+		// handle but left part of the export unread must not make the next
+		// unknown handle STALE.
+		if damaged && !transient {
+			e.lastWalkIO = true
+		}
+		if transient {
+			e.lastWalk = time.Time{}
+		}
 		switch {
 		case found != "":
 			return found, StatusOK
@@ -622,13 +632,11 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			// walk met (an entry's Stat or Times, a listing) into IO once
 			// that object has failed for [transientWindow]; IO is damaged,
 			// so the walk is rate-limited again from then on.
-			e.lastWalk = time.Time{}
 			return "", StatusJukebox
 		}
 		if damaged {
 			// An entry answers I/O and may be the object itself: STALE would
 			// make the client drop a live handle. lastWalk stays set.
-			e.lastWalkIO = true
 			return "", StatusIO
 		}
 		// lastWalk stays set: every entry was read.
