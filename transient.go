@@ -15,6 +15,11 @@ import (
 // up from the fallback (which would change the handle when the driver recovers).
 const transientWindow = 30 * time.Second
 
+// transientForget is the silence after which a run of failures is forgotten and
+// the next failure starts a fresh window. It is several windows, so a client
+// that retries every transientWindow+1 s still meets the bound.
+const transientForget = 10 * transientWindow
+
 // transientMax bounds how many objects are tracked at once. Past it a new
 // failing object is not tracked: it answers IO at once, so the bound on the
 // retries holds however many objects fail.
@@ -41,17 +46,18 @@ type transients struct {
 }
 
 // failing notes one more transient failure of the object and reports whether it
-// has lasted longer than [transientWindow], or the table is full. A run of
-// failures that was not seen for longer than the window is over: the object
-// starts a fresh one, so a failure long after an earlier one is not an old
-// failure that never cleared.
+// has lasted longer than [transientWindow] since its FIRST failure, or the table
+// is full. The bound is absolute from that first failure, not sliding: a retry
+// slower than the window must not restart it. A run is forgotten only after a
+// much longer silence, [transientForget], so a failure long after an earlier
+// one is not an old failure that never cleared.
 func (t *transients) failing(export uint64, path string) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := transientKey{export, path}
 	sp, ok := t.since[k]
-	if ok && now.Sub(sp.last) > transientWindow {
+	if ok && now.Sub(sp.last) > transientForget {
 		ok = false
 	}
 	if !ok {
@@ -73,10 +79,10 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 	return now.Sub(sp.first) > transientWindow
 }
 
-// sweep forgets every run that was not seen for longer than the window.
+// sweep forgets every run that was not seen for longer than [transientForget].
 func (t *transients) sweep(now time.Time) {
 	for k, sp := range t.since {
-		if now.Sub(sp.last) > transientWindow {
+		if now.Sub(sp.last) > transientForget {
 			delete(t.since, k)
 		}
 	}

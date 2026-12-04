@@ -30,9 +30,9 @@ func TestTransientRunUnseenForTheWindowStartsAgain(t *testing.T) {
 	if tr.failing(1, "/f") {
 		t.Fatal("a failure exactly at the window expired")
 	}
-	now = now.Add(31 * time.Second) // unseen for 31 s: the run is over
+	now = now.Add(transientForget + time.Second) // unseen for longer than the forget time: the run is over
 	if tr.failing(1, "/f") {
-		t.Fatal("a failure after a gap longer than the window was taken for an old one")
+		t.Fatal("a failure after a gap longer than the forget time was taken for an old one")
 	}
 	if got := tr.since[transientKey{1, "/f"}]; !got.first.Equal(now) {
 		t.Errorf("the run was not restarted: first=%v now=%v", got.first, now)
@@ -59,7 +59,7 @@ func TestTransientFullTableOfOldRunsIsSwept(t *testing.T) {
 	if !tr.failing(1, "/new") {
 		t.Error("a full table of live runs accepted a new object")
 	}
-	now = now.Add(2 * transientWindow)
+	now = now.Add(transientForget + time.Second)
 	if tr.failing(1, "/new") {
 		t.Error("a full table of old runs refused a new object")
 	}
