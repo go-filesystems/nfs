@@ -148,6 +148,59 @@ func TestOKFromAnotherProcedureDoesNotResetTheWindow(t *testing.T) {
 	}
 }
 
+// X2: the wrapper leaves alone a reply that is not a success or has no status
+// word, on both sides of the guard.
+func TestJukeboxBoundedLeavesUnreadableRepliesAlone(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 7_900_000)
+	// Age the window past its end with ordinary JUKEBOX replies.
+	replyProc(s, procRead, []byte("fh"), "", StatusJukebox)
+	*now = now.Add(transientWindow + time.Second)
+	if got := replyProc(s, procRead, []byte("fh"), "", StatusJukebox); got != StatusIO {
+		t.Fatalf("setup: %v, want IO", got)
+	}
+	// A failed RPC with a JUKEBOX word is not rewritten.
+	args := xdr.NewEncoder(nil)
+	args.Opaque([]byte("fh"))
+	res := xdr.NewEncoder(nil)
+	c := &rpc.Call{Proc: procRead, Args: xdr.NewDecoder(append([]byte(nil), args.Bytes()...)), Res: res}
+	got := s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
+		c.Res.Uint32(uint32(StatusJukebox))
+		return rpc.StatusSystemErr
+	})(c)
+	if got != rpc.StatusSystemErr || Status(binary.BigEndian.Uint32(res.Bytes())) != StatusJukebox {
+		t.Errorf("failed RPC: %v, word %x", got, res.Bytes())
+	}
+}
+
+// X2: a reply with no status word is returned as it is, without a read past its
+// end (its own test, so a crash cannot hide the assertion of the other).
+func TestJukeboxBoundedLeavesAnEmptyReplyAlone(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := xdr.NewEncoder(nil)
+	args.Opaque([]byte("fh"))
+	res := xdr.NewEncoder(nil)
+	c := &rpc.Call{Proc: procRead, Args: xdr.NewDecoder(append([]byte(nil), args.Bytes()...)), Res: res}
+	var got rpc.Status
+	func() {
+		defer func() {
+			if r := recover(); r != nil {
+				t.Errorf("an empty reply made the wrapper panic: %v", r)
+			}
+		}()
+		got = s.jukeboxBounded(func(c *rpc.Call) rpc.Status { return rpc.StatusSuccess })(c)
+	}()
+	if got != rpc.StatusSuccess || res.Len() != 0 {
+		t.Errorf("empty reply: %v, %d bytes", got, res.Len())
+	}
+}
+
 // X2: a procedure that names a child has one window per child name: a sibling's
 // first JUKEBOX is not answered IO because another child of the directory has
 // been failing; a name that cannot be decoded still gets a window.
