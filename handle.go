@@ -606,7 +606,7 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	found := ""
 	transient := false
 	damaged := false
-	if a, st := s.attrFor(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
+	if a, st := s.attrLive(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
 		found = "/"
 	} else {
 		unread(st, &transient, &damaged)
@@ -618,8 +618,10 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			return found, StatusOK
 		case transient:
 			// Not counted against the walk interval: the retry walks again.
-			// Bounded, as each unread entry turns into IO (and is then counted
-			// as read) once its own window has passed.
+			// Bounded by [transients.bound], which turns every JUKEBOX the
+			// walk met (an entry's Stat or Times, a listing) into IO once
+			// that object has failed for [transientWindow]; IO is damaged,
+			// so the walk is rate-limited again from then on.
 			e.lastWalk = time.Time{}
 			return "", StatusJukebox
 		}
@@ -637,7 +639,7 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	for len(queue) > 0 {
 		dir := queue[0]
 		queue = queue[1:]
-		names, st := s.listDir(e, dir)
+		names, st := s.listDirWith(e, dir, liveStatus)
 		if st != StatusOK {
 			unread(st, &transient, &damaged)
 			continue
@@ -651,9 +653,12 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			// after one table's worth of paths, further learning would only
 			// push out what this walk just recorded.
 			if walked++; walked > s.handles.max {
+				// Entries past the cut were never read: the walk proved
+				// nothing about them, so it cannot conclude STALE.
+				damaged = true
 				return verdict()
 			}
-			a, st := s.attrFor(e, full)
+			a, st := s.attrLive(e, full)
 			if st != StatusOK {
 				unread(st, &transient, &damaged)
 				continue

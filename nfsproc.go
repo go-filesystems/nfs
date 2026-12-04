@@ -58,6 +58,7 @@ func (s *Server) nfsProgram() *rpc.Program {
 	// the handle table, then the generation table; nothing takes renameMu while
 	// holding another.
 	shared := func(p rpc.Proc) rpc.Proc {
+		p = s.jukeboxBounded(p)
 		return func(c *rpc.Call) rpc.Status {
 			s.renameMu.RLock()
 			defer s.renameMu.RUnlock()
@@ -65,6 +66,7 @@ func (s *Server) nfsProgram() *rpc.Program {
 		}
 	}
 	exclusive := func(p rpc.Proc) rpc.Proc {
+		p = s.jukeboxBounded(p)
 		return func(c *rpc.Call) rpc.Status {
 			s.renameMu.Lock()
 			defer s.renameMu.Unlock()
@@ -105,6 +107,38 @@ func (s *Server) nfsProgram() *rpc.Program {
 		Ranges: map[uint32]func(xdr.Decoder) (inflight.Span, bool){
 			procRead: readRange,
 		},
+	}
+}
+
+// jukeboxBounded wraps a procedure so that NFS3ERR_JUKEBOX leaves the server
+// only through [transients.bound], keyed by the file handle the call began
+// with. ⛔ Every NFSv3 procedure is registered through it (see nfsProgram), so a
+// path that answers JUKEBOX from a READ, a WRITE, a CREATE or anything else
+// that lacks a window of its own still turns into NFS3ERR_IO once the handle
+// has failed for [transientWindow]; the reply body is the same for every
+// failure status, so only the leading status word is rewritten.
+func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
+	return func(c *rpc.Call) rpc.Status {
+		args := *c.Args // a copy: the procedure consumes the original
+		mark := c.Res.Len()
+		rs := p(c)
+		if rs != rpc.StatusSuccess || c.Res.Len() < mark+4 {
+			return rs
+		}
+		st := Status(binary.BigEndian.Uint32(c.Res.Bytes()[mark:]))
+		if st != StatusJukebox && (st != StatusOK || s.transientStat.idle()) {
+			return rs
+		}
+		fh, err := args.Opaque()
+		if err != nil {
+			return rs
+		}
+		if st == StatusOK {
+			s.transientStat.recovered(0, fhWindowKey(fh))
+		} else if s.transientStat.bound(0, fhWindowKey(fh), st) != st {
+			c.Res.PutUint32At(mark, uint32(StatusIO))
+		}
+		return rs
 	}
 }
 
@@ -486,9 +520,15 @@ func (s *Server) readAt(e *export, path string, off uint64, count int, res *xdr.
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) listDir(e *export, path string) ([]string, Status) {
+	return s.listDirWith(e, path, statusFor)
+}
+
+// listDirWith is listDir with the classification of a failure chosen by the
+// caller: a walk passes [liveStatus].
+func (s *Server) listDirWith(e *export, path string, classify func(error, Status) Status) ([]string, Status) {
 	ents, err := e.fs.ListDir(path)
 	if err != nil {
-		return nil, statusFor(err, StatusNotDir)
+		return nil, s.transientStat.bound(e.id, listKey(path), classify(err, StatusNotDir))
 	}
 	names := make([]string, 0, len(ents))
 	for _, ent := range ents {

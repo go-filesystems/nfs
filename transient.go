@@ -94,3 +94,27 @@ func (t *transients) recovered(export uint64, path string) {
 	t.n.Store(int64(len(t.since)))
 	t.mu.Unlock()
 }
+
+// bound is THE place a JUKEBOX gets its window. Every producer of NFS3ERR_JUKEBOX
+// (a Stat, a Times, a listing, an identity read, and, at the dispatcher, every
+// procedure's reply) passes the status through here with the key of what failed:
+// a status other than JUKEBOX is returned as it is, a JUKEBOX is returned as it
+// is until the object has failed for longer than [transientWindow], and as
+// NFS3ERR_IO from then on. A hard mount retries a JUKEBOX for ever; nothing may
+// answer one that has no end.
+func (t *transients) bound(export uint64, key string, st Status) Status {
+	if st == StatusJukebox && t.failing(export, key) {
+		return StatusIO
+	}
+	return st
+}
+
+// idle reports that nothing is being tracked as failing.
+func (t *transients) idle() bool { return t.n.Load() == 0 }
+
+// listKey and fhWindowKey keep the windows of a directory listing and of a file
+// handle apart from the window of a path's Stat in the same table.
+func listKey(path string) string   { return "\x00list:" + path }
+func fhWindowKey(fh []byte) string { return "\x00fh:" + string(fh) }
+
+func timesKey(path string) string { return "\x00times:" + path }

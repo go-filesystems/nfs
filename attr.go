@@ -62,17 +62,26 @@ const blockSize = 512
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) attrFor(e *export, path string) (fattr, Status) {
+	return s.attrForWith(e, path, statusFor)
+}
+
+// attrLive is attrFor for a decision about whether an object is THERE (a
+// handle's object, a walk's entry): NOENT only from the error's identity, never
+// from its words. See [liveStatus].
+//
+// The caller must hold [Server.fsmu].
+func (s *Server) attrLive(e *export, path string) (fattr, Status) {
+	return s.attrForWith(e, path, liveStatus)
+}
+
+func (s *Server) attrForWith(e *export, path string, classify func(error, Status) Status) (fattr, Status) {
 	st, err := e.fs.Stat(path)
 	if err != nil {
 		// Only an error that says the object is not there is NOENT (which a
 		// handle turns into STALE, "gone"). An error nothing classifies says
 		// nothing about the object: JUKEBOX, then IO past the window.
-		stt := statusFor(err, StatusJukebox)
 		// Its own table: the identity read of the same path keeps its window.
-		if stt == StatusJukebox && s.transientStat.failing(e.id, path) {
-			stt = StatusIO
-		}
-		return fattr{}, stt
+		return fattr{}, s.transientStat.bound(e.id, path, classify(err, StatusJukebox))
 	}
 	s.transientStat.recovered(e.id, path)
 	if st == nil {
@@ -147,8 +156,9 @@ func (s *Server) attrFromStat(e *export, path string, st filesystem.Stat) (fattr
 			// it would differ from the one a handle carries and turn a live
 			// object STALE, or worse, differ between two reads of one object.
 			// The client retries a JUKEBOX; it never sees a different id.
-			return fattr{}, statusFor(err, StatusJukebox)
+			return fattr{}, s.transientStat.bound(e.id, timesKey(path), liveStatus(err, StatusJukebox))
 		}
+		s.transientStat.recovered(e.id, timesKey(path))
 		ft, haveFT = t, true
 		a.setTimes(ft, s.start)
 	}

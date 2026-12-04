@@ -2,6 +2,7 @@ package nfs_test
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -87,7 +88,9 @@ func (m *memFS) Close() error {
 func (m *memFS) node(path string) (*memNode, error) {
 	n, ok := m.nodes[path]
 	if !ok {
-		return nil, errors.New("memfs: " + path + " not found")
+		// Like every released driver, the error carries fs.ErrNotExist: a
+		// handle is STALE only on that identity, never on the words.
+		return nil, fmt.Errorf("memfs: %s not found: %w", path, fs.ErrNotExist)
 	}
 	return n, nil
 }

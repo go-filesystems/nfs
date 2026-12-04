@@ -488,8 +488,14 @@ func errorText(err error) string {
 		var le *os.LinkError
 		switch {
 		case errors.As(err, &pe):
+			if pe.Err == nil {
+				return ""
+			}
 			err = pe.Err
 		case errors.As(err, &le):
+			if le.Err == nil {
+				return ""
+			}
 			err = le.Err
 		default:
 			return err.Error()
@@ -518,7 +524,7 @@ func statusFor(err error, fallback Status) Status {
 		return StatusDQuot
 	case errors.Is(err, errNoSpace):
 		return StatusNoSpc
-	case errors.Is(err, errProcFiles), errors.Is(err, errSysFiles):
+	case errors.Is(err, errProcFiles), errors.Is(err, errProcFilesAlt), errors.Is(err, errSysFiles):
 		// Descriptor exhaustion is a condition of the moment: RFC 1813 gives
 		// JUKEBOX for "try again later", and no table below may turn the words
 		// "too many open files" into a link count.
@@ -690,4 +696,18 @@ func (s *Server) mayWrite(c *rpc.Call, e *export) bool {
 	}
 	_, w := e.permits(c)
 	return w
+}
+
+// liveStatus is statusFor for a failure met while deciding whether an object is
+// there. ⛔ Only the error's own identity may say "not there": errors.Is
+// fs.ErrNotExist. A status that statusFor took from the WORDS of the error
+// (a driver that words the client's path into its own error, a name such as
+// "not found") is never NOENT here, because NOENT on a handle becomes STALE and
+// a client drops a live object; it falls to fallback instead.
+func liveStatus(err error, fallback Status) Status {
+	st := statusFor(err, fallback)
+	if st == StatusNoEnt && !errors.Is(err, fs.ErrNotExist) {
+		return fallback
+	}
+	return st
 }

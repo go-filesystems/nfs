@@ -134,10 +134,7 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 			// JUKEBOX makes the client retry; past the window it is an I/O
 			// error, so one object that never recovers cannot hang a hard
 			// mount for ever.
-			if s.transient.failing(e.id, path) {
-				return objID{}, StatusIO
-			}
-			return objID{}, StatusJukebox
+			return objID{}, s.transient.bound(e.id, path, StatusJukebox)
 		}
 	}
 	if sb, ok := e.fs.(InodeStability); !ok || !sb.StableInodes() {
@@ -167,7 +164,7 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) attrOf(e *export, path string, want objID) (fattr, Status) {
-	a, st := s.attrFor(e, path)
+	a, st := s.attrLive(e, path)
 	switch {
 	case st == StatusNoEnt:
 		return fattr{}, StatusStale
