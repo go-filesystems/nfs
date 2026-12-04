@@ -530,7 +530,14 @@ func statusFor(err error, fallback Status) Status {
 		// "too many open files" into a link count.
 		return StatusJukebox
 	}
-	low := strings.ToLower(errorText(err))
+	// An error that carries an errno is classified by the errno's own text; the
+	// words of a driver around it (a path a client chose) decide nothing. Only
+	// an error with no errno, which is all Plan 9 has, is read as text.
+	text, ok := errnoText(err)
+	if !ok {
+		text = errorText(err)
+	}
+	low := strings.ToLower(text)
 	for _, m := range substringStatus {
 		if strings.Contains(low, m.frag) {
 			return m.status
