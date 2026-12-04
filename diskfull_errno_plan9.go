@@ -12,3 +12,7 @@ var (
 	errProcFiles = errors.New("nfs: no errno EMFILE on plan9")
 	errSysFiles  = errors.New("nfs: no errno ENFILE on plan9")
 )
+
+// errProcFilesAlt is the Windows second spelling of errProcFiles; plan9 has
+// none, so it is a stand-in nothing returns.
+var errProcFilesAlt = errors.New("nfs: no second EMFILE spelling on plan9")
