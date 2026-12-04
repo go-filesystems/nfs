@@ -45,6 +45,47 @@ func TestReview4RediscoverDuringTransientIsStale(t *testing.T) {
 	}
 }
 
+// fhArg carries the walk's verdict to the client: JUKEBOX while an entry cannot
+// be read, then the live handle's path once it can, and STALE for a handle that
+// names nothing (that last case is TestRediscoverBranches').
+func TestFhArgAnswersTheRediscoveryVerdict(t *testing.T) {
+	fail := false
+	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
+	key, _ := NewHandleKey()
+	a, _ := New()
+	a.Export("/", fs)
+	a.SetHandleKey(key)
+	ea := a.byPath["/"]
+	mint := func(p string) []byte {
+		na, st := a.attrFor(ea, p)
+		if st != StatusOK {
+			t.Fatalf("attrFor(%q): %v", p, st)
+		}
+		return a.handles.Handle(ea.id, p, na.obj)
+	}
+	live := mint("/a/f")
+	b, _ := New()
+	b.Export("/", fs)
+	b.SetHandleKey(key)
+	call := func(h []byte) (string, Status) {
+		e := xdr.NewEncoder(nil)
+		e.Opaque(h)
+		_, p, _, st, garbage := b.fhArg(&rpc.Call{Args: xdr.NewDecoder(e.Bytes()), Res: xdr.NewEncoder(nil)})
+		if garbage {
+			t.Fatal("garbage")
+		}
+		return p, st
+	}
+	fail = true
+	if _, st := call(live); st != StatusJukebox {
+		t.Errorf("during the error: %v, want JUKEBOX", st)
+	}
+	fail = false
+	if p, st := call(live); st != StatusOK || p != "/a/f" {
+		t.Errorf("after it: %q %v, want /a/f OK", p, st)
+	}
+}
+
 // A walk that completes with no transient error and finds nothing is STALE,
 // and is then not repeated for rediscoverInterval.
 func TestRediscoverCompleteWalkIsStale(t *testing.T) {
