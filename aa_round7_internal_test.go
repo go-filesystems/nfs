@@ -407,3 +407,82 @@ func TestBothSpellingsOfDescriptorExhaustionAreJukebox(t *testing.T) {
 		}
 	}
 }
+
+// A call with no decodable handle has no window to join: a JUKEBOX stays
+// JUKEBOX however long it lasts, and an OK reply while nothing fails does no
+// decoding at all (the common path of every reply).
+func TestDispatcherWithoutAHandleAndTheIdlePath(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 7_500_000)
+	reply := func(st Status) Status {
+		res := xdr.NewEncoder(nil)
+		p := s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
+			c.Res.Uint32(uint32(st))
+			return rpc.StatusSuccess
+		})
+		p(&rpc.Call{Args: xdr.NewDecoder(nil), Res: res})
+		return Status(binary.BigEndian.Uint32(res.Bytes()))
+	}
+	for i := 0; i < 5; i++ {
+		if got := reply(StatusJukebox); got != StatusJukebox {
+			t.Fatalf("round %d: %v, want JUKEBOX: nothing names a window", i, got)
+		}
+		*now = now.Add(transientWindow / 2)
+	}
+
+	fh := []byte("an-idle-handle")
+	enc := xdr.NewEncoder(nil)
+	enc.Opaque(fh)
+	raw := append([]byte(nil), enc.Bytes()...)
+	run := func() float64 {
+		return testing.AllocsPerRun(50, func() {
+			c := &rpc.Call{Args: xdr.NewDecoder(raw), Res: xdr.NewEncoder(nil)}
+			s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
+				c.Res.Uint32(uint32(StatusOK))
+				return rpc.StatusSuccess
+			})(c)
+		})
+	}
+	idle := run()
+	s.transientStat.bound(0, "busy", StatusJukebox) // something is failing now
+	if busy := run(); !(idle < busy) {
+		t.Fatalf("an OK reply on an idle table allocates %v, busy %v: the idle path must skip the decode", idle, busy)
+	}
+}
+
+// The same refusal, asserted rather than survived: a nil Err gives the empty
+// text and the fallback status, with the panic caught and named.
+func TestErrorTextOfAnEmptyErrorIsEmptyNotACrash(t *testing.T) {
+	for label, err := range map[string]error{
+		"path": &fs.PathError{Op: "stat", Path: "x"},
+		"link": &os.LinkError{Op: "link", Old: "a", New: "b"},
+	} {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("%s: panic %v", label, r)
+				}
+			}()
+			if got := errorText(err); got != "" {
+				t.Errorf("%s: text %q, want empty", label, got)
+			}
+		}()
+	}
+}
+
+// A procedure that wrote no status word is passed through untouched.
+func TestDispatcherPassesAShortReplyThrough(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := xdr.NewEncoder(nil)
+	rs := s.jukeboxBounded(func(*rpc.Call) rpc.Status { return rpc.StatusSuccess })(
+		&rpc.Call{Args: xdr.NewDecoder(nil), Res: res})
+	if rs != rpc.StatusSuccess || res.Len() != 0 {
+		t.Fatalf("status %v, %d bytes written", rs, res.Len())
+	}
+}
