@@ -71,6 +71,10 @@ type export struct {
 	// lastWalk is when [Server.rediscover] last walked this export. It is
 	// guarded by [Server.fsmu], which every walk holds.
 	lastWalk time.Time
+	// lastWalkIO is true when that walk found nothing but met an entry
+	// answering I/O, so a call inside the rate limit answers I/O too, never
+	// STALE. Guarded like lastWalk.
+	lastWalkIO bool
 }
 
 // Server is an NFSv3 and MOUNTv3 server.
@@ -459,6 +463,9 @@ var substringStatus = []struct {
 	{"not found", StatusNoEnt},
 	{"no such", StatusNoEnt},
 	{"does not exist", StatusNoEnt},
+	// os.Root refuses a name that leaves the root: nothing is there for the
+	// export, and it is not a failure of the moment.
+	{"path escapes", StatusNoEnt},
 	{"not a directory", StatusNotDir},
 	{"is a directory", StatusIsDir},
 	{"not a regular file", StatusInval},

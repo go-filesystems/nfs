@@ -49,8 +49,8 @@ func TestRediscoverVerdictForTheRootAndForAnEntryAlone(t *testing.T) {
 			t.Fatalf("%s at the end of its window: %v, want JUKEBOX", bad, st)
 		}
 		now = now.Add(time.Second)
-		if _, st := s.rediscoverSt(e, nobody); st != StatusStale {
-			t.Errorf("%s past its window (I/O, counted as read): %v, want STALE", bad, st)
+		if _, st := s.rediscoverSt(e, nobody); st != StatusIO {
+			t.Errorf("%s past its window (known damaged): %v, want I/O, never STALE", bad, st)
 		}
 		if e.lastWalk.IsZero() {
 			t.Errorf("%s past its window: the walk was not counted against the interval", bad)

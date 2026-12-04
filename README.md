@@ -156,9 +156,12 @@ is documented rather than merely implemented. A handle is 60 bytes:
   The same holds after a restart: a handle the server must find by
   walking the export is answered `NFS3ERR_JUKEBOX` (not `NFS3ERR_STALE`) while
   an entry cannot be read inside its window, and the walk is repeated at the
-  next call; a walk that read every entry, or met only entries already
-  answering `NFS3ERR_IO`, and found nothing answers `NFS3ERR_STALE`, and the
-  next walk waits for the rate-limit interval. Limitation: a backing
+  next call; a walk that read every entry and found nothing answers
+  `NFS3ERR_STALE`. A walk that found nothing but met an entry already
+  answering `NFS3ERR_IO` answers `NFS3ERR_IO`, never `NFS3ERR_STALE` (the
+  object may be that entry, and STALE makes the client drop a live handle);
+  either way the next walk waits for the rate-limit interval, and a call
+  inside it gets the same answer. Limitation: a backing
   filesystem on the network that relays `EPERM` or `EINVAL` for a failure of
   the moment is read as "this object has no identity" and its objects take the
   fallback id below, so an object could change id when the failure clears. A

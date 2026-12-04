@@ -580,15 +580,22 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	}
 	now := time.Now()
 	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval {
+		if e.lastWalkIO {
+			return "", StatusIO
+		}
 		return "", StatusStale
 	}
 	e.lastWalk = now
+	e.lastWalkIO = false
 	found := ""
 	transient := false
+	damaged := false
 	if a, st := s.attrFor(e, "/"); st == StatusOK && s.handles.learn(e.id, "/", a.obj) == id {
 		found = "/"
 	} else if unreadNow(st) {
 		transient = true
+	} else if st == StatusIO {
+		damaged = true
 	}
 	// verdict is the answer for a walk that ends here.
 	verdict := func() (string, Status) {
@@ -602,7 +609,13 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			e.lastWalk = time.Time{}
 			return "", StatusJukebox
 		}
-		// lastWalk stays set: every entry was read, or is known damaged.
+		if damaged {
+			// An entry answers I/O and may be the object itself: STALE would
+			// make the client drop a live handle. lastWalk stays set.
+			e.lastWalkIO = true
+			return "", StatusIO
+		}
+		// lastWalk stays set: every entry was read.
 		return "", StatusStale
 	}
 	queue := []string{"/"}
@@ -629,6 +642,8 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 			if st != StatusOK {
 				if unreadNow(st) {
 					transient = true
+				} else if st == StatusIO {
+					damaged = true
 				}
 				continue
 			}

@@ -213,7 +213,12 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 	dirAttr, dirSt := s.attrOf(e, dir, dirObj)
 	var objAttr fattr
 	objSt := dirSt
-	if dirSt != StatusStale {
+	switch {
+	case dirSt == StatusOK && dirAttr.ftype != ftypeDir:
+		// RFC 1813 §3.3.3: the handle must name a directory. Nothing under a
+		// file or a link is looked up, so no entry is read for it.
+		objSt = StatusNotDir
+	case dirSt != StatusStale:
 		objAttr, objSt = s.attrFor(e, full)
 	}
 	s.fsmu.Unlock()

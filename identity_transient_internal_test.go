@@ -210,15 +210,15 @@ func TestRediscoverTransientIsBoundedByTheWindow(t *testing.T) {
 		t.Fatalf("inside the window: %v, want JUKEBOX", st)
 	}
 	now = now.Add(15 * time.Second)
-	if _, st := b.rediscoverSt(e, nobody); st != StatusStale {
-		t.Errorf("past the window: %v, want STALE (every entry read or known damaged)", st)
+	if _, st := b.rediscoverSt(e, nobody); st != StatusIO {
+		t.Errorf("past the window: %v, want I/O (an entry is known damaged, so absence is unproven)", st)
 	}
 	if e.lastWalk.IsZero() {
 		t.Error("that walk was not counted against the interval: every miss would walk again")
 	}
 	// The next miss costs no walk: the rate limit answers.
 	last := e.lastWalk
-	if _, st := b.rediscoverSt(e, nobody); st != StatusStale || e.lastWalk != last {
+	if _, st := b.rediscoverSt(e, nobody); st != StatusIO || e.lastWalk != last {
 		t.Errorf("a miss inside the interval: %v, walked again: %v", st, e.lastWalk != last)
 	}
 }
