@@ -2,7 +2,7 @@ github.com/go-filesystems/inflight v0.7.0 h1:6ItsEp9YBYW8Kmj8h7FvuGkuaxZmY2+4iSq
 github.com/go-filesystems/inflight v0.7.0/go.mod h1:S8CMMqsFJit6z/rNukkiJ6Pyz1i7SNkXnyNZGmv6BEo=
 github.com/go-filesystems/interface v0.6.0 h1:+7nA5FHgs/B03rZ9p81bkm0+6ew9fEntTFK8L5Uu6pk=
 github.com/go-filesystems/interface v0.6.0/go.mod h1:u9v8mvapNV8djzObwCECdyd2g6JBU6HNTR4EAqxOn6U=
-github.com/go-filesystems/osfs v0.4.1-0.20261204055726-17536ff7379a h1:MOzqjVfD64DZc2fDfd9kL9z0oLlnOHvcrMkPWDBA8ts=
-github.com/go-filesystems/osfs v0.4.1-0.20261204055726-17536ff7379a/go.mod h1:oWxuEP/IU+ZaAv2E8WCvDubcIpkhUU3vY+w/s7XfI88=
+github.com/go-filesystems/osfs v0.5.0 h1:S03e2KAWRzmfOfXWkWL42HZF3OWCpczNIYu0U15fsqQ=
+github.com/go-filesystems/osfs v0.5.0/go.mod h1:oWxuEP/IU+ZaAv2E8WCvDubcIpkhUU3vY+w/s7XfI88=
 golang.org/x/sys v0.50.0 h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=
 golang.org/x/sys v0.50.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=

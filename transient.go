@@ -2,69 +2,95 @@ package nfs
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
-// transientWindow is how long one object (or one rediscovery walk) may keep
-// answering NFS3ERR_JUKEBOX because its driver cannot give an identity right
-// now. JUKEBOX makes a client retry, and a hard mount retries for ever, so an
-// object whose identity never comes (a failure that is not going to clear) would
-// hang its callers without end. Past the window the answer is NFS3ERR_IO: an
-// error a client reports, never NFS3ERR_STALE (which says the object is gone)
-// and never an identity made up from the fallback (which would change the
-// handle when the driver recovers).
+// transientWindow is how long one object may keep answering NFS3ERR_JUKEBOX
+// because its driver cannot give an identity right now. JUKEBOX makes a client
+// retry, and a hard mount retries for ever, so an object whose identity never
+// comes (a failure that is not going to clear) would hang its callers without
+// end. Past the window the answer is NFS3ERR_IO: an error a client reports,
+// never NFS3ERR_STALE (which says the object is gone) and never an identity made
+// up from the fallback (which would change the handle when the driver recovers).
 const transientWindow = 30 * time.Second
 
-// transientMax bounds how many objects are tracked at once. Past it an
-// arbitrary one is forgotten, which only restarts its window.
+// transientMax bounds how many objects are tracked at once. Past it a new
+// failing object is not tracked: it answers IO at once, so the bound on the
+// retries holds however many objects fail.
 const transientMax = 1024
 
 // transientClock is the clock the window is read from; a test replaces it.
 var transientClock = time.Now
-
-// walkKey is the path under which a rediscovery walk is tracked: it is not a
-// path an export can hold, as paths start with a slash.
-const walkKey = "walk"
 
 type transientKey struct {
 	export uint64
 	path   string
 }
 
+// transientSpan is when an object first failed in the current run of failures,
+// and when it was last seen failing.
+type transientSpan struct{ first, last time.Time }
+
 // transients remembers since when each object has been answering a transient
-// identity error.
+// error.
 type transients struct {
 	mu    sync.Mutex
-	since map[transientKey]time.Time
+	since map[transientKey]transientSpan
+	n     atomic.Int64 // len(since), readable without mu
 }
 
 // failing notes one more transient failure of the object and reports whether it
-// has lasted longer than [transientWindow].
+// has lasted longer than [transientWindow], or the table is full. A run of
+// failures that was not seen for longer than the window is over: the object
+// starts a fresh one, so a failure long after an earlier one is not an old
+// failure that never cleared.
 func (t *transients) failing(export uint64, path string) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := transientKey{export, path}
-	first, ok := t.since[k]
+	sp, ok := t.since[k]
+	if ok && now.Sub(sp.last) > transientWindow {
+		ok = false
+	}
 	if !ok {
-		if t.since == nil {
-			t.since = make(map[transientKey]time.Time)
-		}
-		if len(t.since) >= transientMax {
-			for old := range t.since {
-				delete(t.since, old)
-				break
+		if _, held := t.since[k]; !held && len(t.since) >= transientMax {
+			t.sweep(now)
+			if len(t.since) >= transientMax {
+				return true
 			}
 		}
-		t.since[k] = now
+		if t.since == nil {
+			t.since = make(map[transientKey]transientSpan)
+		}
+		t.since[k] = transientSpan{now, now}
+		t.n.Store(int64(len(t.since)))
 		return false
 	}
-	return now.Sub(first) > transientWindow
+	sp.last = now
+	t.since[k] = sp
+	return now.Sub(sp.first) > transientWindow
 }
 
-// recovered forgets the object: its identity was read.
+// sweep forgets every run that was not seen for longer than the window.
+func (t *transients) sweep(now time.Time) {
+	for k, sp := range t.since {
+		if now.Sub(sp.last) > transientWindow {
+			delete(t.since, k)
+		}
+	}
+	t.n.Store(int64(len(t.since)))
+}
+
+// recovered forgets the object: it was read. It is on the path of every
+// successful read, so it takes no lock while nothing fails.
 func (t *transients) recovered(export uint64, path string) {
+	if t.n.Load() == 0 {
+		return
+	}
 	t.mu.Lock()
 	delete(t.since, transientKey{export, path})
+	t.n.Store(int64(len(t.since)))
 	t.mu.Unlock()
 }

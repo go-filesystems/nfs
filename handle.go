@@ -530,9 +530,11 @@ func (s *handleStore) fileID(export uint64, path string) uint64 {
 }
 
 // unreadNow reports an attribute status that says the entry could not be read
-// right now: JUKEBOX, or the I/O error a transient failure turns into past
-// [transientWindow]. A walk that met one cannot conclude that a handle is gone.
-func unreadNow(st Status) bool { return st == StatusJukebox || st == StatusIO }
+// right now and is worth retrying: JUKEBOX. An entry that answers IO has failed
+// for longer than [transientWindow]: it is known damaged, so a walk counts it as
+// read (it is not retried for ever) and does not let it hold every other handle
+// in JUKEBOX, or make every miss cost a new walk.
+func unreadNow(st Status) bool { return st == StatusJukebox }
 
 // rediscoverInterval bounds how often unknown handles may cost a walk of one
 // export. One walk records every path that exists, so a second walk soon
@@ -561,8 +563,12 @@ const rediscoverInterval = 10 * time.Second
 // The answer is StatusOK with the path; StatusStale when a walk that read every
 // entry found nothing; StatusJukebox when an entry could not be read right now
 // (a transient identity error), in which case nothing is concluded and the walk
-// is not counted against rediscoverInterval, so the retry walks again; and
-// StatusIO when that has lasted past [transientWindow].
+// is not counted against rediscoverInterval, so the retry walks again. An entry
+// that has stayed unreadable past [transientWindow] answers IO to its own
+// callers and is counted as read by a walk: once every other entry was read, a
+// handle found nowhere is STALE (rate-limited by rediscoverInterval), so a
+// deleted file never answers IO for ever and a damaged directory never costs a
+// walk per miss.
 func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	// Callers must NOT hold fsmu: it is not re-entrant (see fhArg).
 	s.fsmu.Lock()
@@ -588,16 +594,15 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 	verdict := func() (string, Status) {
 		switch {
 		case found != "":
-			s.transient.recovered(e.id, walkKey)
 			return found, StatusOK
 		case transient:
+			// Not counted against the walk interval: the retry walks again.
+			// Bounded, as each unread entry turns into IO (and is then counted
+			// as read) once its own window has passed.
 			e.lastWalk = time.Time{}
-			if s.transient.failing(e.id, walkKey) {
-				return "", StatusIO
-			}
 			return "", StatusJukebox
 		}
-		s.transient.recovered(e.id, walkKey)
+		// lastWalk stays set: every entry was read, or is known damaged.
 		return "", StatusStale
 	}
 	queue := []string{"/"}

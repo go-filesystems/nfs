@@ -64,8 +64,17 @@ const blockSize = 512
 func (s *Server) attrFor(e *export, path string) (fattr, Status) {
 	st, err := e.fs.Stat(path)
 	if err != nil {
-		return fattr{}, statusFor(err, StatusNoEnt)
+		// Only an error that says the object is not there is NOENT (which a
+		// handle turns into STALE, "gone"). An error nothing classifies says
+		// nothing about the object: JUKEBOX, then IO past the window.
+		stt := statusFor(err, StatusJukebox)
+		// Its own table: the identity read of the same path keeps its window.
+		if stt == StatusJukebox && s.transientStat.failing(e.id, path) {
+			stt = StatusIO
+		}
+		return fattr{}, stt
 	}
+	s.transientStat.recovered(e.id, path)
 	if st == nil {
 		// A driver returning (nil, nil) is a bug, but it is *this* process
 		// that would take the nil dereference, in a per-connection goroutine

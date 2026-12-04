@@ -147,10 +147,21 @@ is documented rather than merely implemented. A handle is 60 bytes:
   occasion). The retry is bounded: an object that keeps failing for longer than
   30 seconds (`transientWindow`) is answered `NFS3ERR_IO` instead, so a hard
   mount does not wait for ever on one bad object; a successful read starts the
-  window anew. The same holds after a restart: a handle the server must find by
+  window anew, and so does a gap of more than the window with no failure seen.
+  At most 1024 objects are tracked at once; past that, a new failing object
+  is answered `NFS3ERR_IO` at once. A `Stat` error that does not say the object
+  is absent follows the same rule (`NFS3ERR_JUKEBOX`, then `NFS3ERR_IO`); only
+  "does not exist" is `NFS3ERR_NOENT`. A RENAME of an object whose identity
+  cannot be read is answered the same way, before the driver renames anything.
+  The same holds after a restart: a handle the server must find by
   walking the export is answered `NFS3ERR_JUKEBOX` (not `NFS3ERR_STALE`) while
-  an entry cannot be read, and the walk is repeated at the next call; only a
-  walk that read every entry and found nothing answers `NFS3ERR_STALE`. A
+  an entry cannot be read inside its window, and the walk is repeated at the
+  next call; a walk that read every entry, or met only entries already
+  answering `NFS3ERR_IO`, and found nothing answers `NFS3ERR_STALE`, and the
+  next walk waits for the rate-limit interval. Limitation: a backing
+  filesystem on the network that relays `EPERM` or `EINVAL` for a failure of
+  the moment is read as "this object has no identity" and its objects take the
+  fallback id below, so an object could change id when the failure clears. A
   CREATE, MKDIR or SYMLINK whose new object cannot be identified at that moment
   answers OK with no handle and no attributes, so the client does a LOOKUP.
   Otherwise the object id is a generation the server keeps itself

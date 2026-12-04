@@ -114,6 +114,10 @@ func TestRediscoverBranches(t *testing.T) {
 		}
 	})
 	t.Run("walk interval", func(t *testing.T) {
+		// A tree with nothing unreadable: a walk that read every entry is counted
+		// against the interval (an unreadable entry would make the next miss walk
+		// again, which is tested apart).
+		tree := treeFS{dirs: map[string][]string{"/": {"a"}, "/a": {}}}
 		b, e, id := twinOf(t, tree, "/missing")
 		if _, ok := b.rediscover(e, id); ok {
 			t.Fatal("found a path that does not exist")

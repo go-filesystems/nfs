@@ -163,7 +163,8 @@ func TestTransientIdentityIsBoundedByTheWindow(t *testing.T) {
 		{0, StatusJukebox},
 		{transientWindow, StatusJukebox},
 		{time.Second, StatusIO},
-		{time.Hour, StatusIO},
+		{25 * time.Second, StatusIO},
+		{25 * time.Second, StatusIO},
 	} {
 		now = now.Add(step.after)
 		if a, st := s.attrFor(e, "/f"); st != step.want || a.obj != (objID{}) {
@@ -185,31 +186,93 @@ func TestTransientIdentityIsBoundedByTheWindow(t *testing.T) {
 	}
 }
 
-// A rediscovery walk that keeps meeting a transient error is bounded the same way.
+// A rediscovery walk that keeps meeting an unreadable entry is bounded by that
+// entry's window: past it the entry is known damaged, the walk counts it as read,
+// a handle found nowhere is STALE, and the walk is then rate-limited (a miss does
+// not cost a walk every time) instead of repeating for ever.
 func TestRediscoverTransientIsBoundedByTheWindow(t *testing.T) {
 	fail := false
 	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
-	b, e, id := twinOf(t, fs, "/a/f")
+	b, e, _ := twinOf(t, fs, "/a/f")
+	var nobody handleID
 	now := time.Unix(2_000_000, 0)
 	defer func(old func() time.Time) { transientClock = old }(transientClock)
 	transientClock = func() time.Time { return now }
 	fail = true
-	if _, st := b.rediscoverSt(e, id); st != StatusJukebox {
+	if _, st := b.rediscoverSt(e, nobody); st != StatusJukebox {
 		t.Fatalf("first: %v, want JUKEBOX", st)
 	}
-	now = now.Add(transientWindow + time.Second)
-	if _, st := b.rediscoverSt(e, id); st != StatusIO {
-		t.Errorf("past the window: %v, want IO", st)
+	if !e.lastWalk.IsZero() {
+		t.Fatal("a walk that read nothing was counted against the interval")
+	}
+	now = now.Add(20 * time.Second)
+	if _, st := b.rediscoverSt(e, nobody); st != StatusJukebox {
+		t.Fatalf("inside the window: %v, want JUKEBOX", st)
+	}
+	now = now.Add(15 * time.Second)
+	if _, st := b.rediscoverSt(e, nobody); st != StatusStale {
+		t.Errorf("past the window: %v, want STALE (every entry read or known damaged)", st)
+	}
+	if e.lastWalk.IsZero() {
+		t.Error("that walk was not counted against the interval: every miss would walk again")
+	}
+	// The next miss costs no walk: the rate limit answers.
+	last := e.lastWalk
+	if _, st := b.rediscoverSt(e, nobody); st != StatusStale || e.lastWalk != last {
+		t.Errorf("a miss inside the interval: %v, walked again: %v", st, e.lastWalk != last)
 	}
 }
 
-// The table of tracked objects is bounded.
+// The table of tracked objects is bounded, and a full table is fail-safe: a new
+// failing object answers IO at once, a tracked one keeps its window, and a
+// recovery frees a slot.
 func TestTransientTableIsBounded(t *testing.T) {
 	var tr transients
-	for i := 0; i < 3*transientMax; i++ {
-		tr.failing(1, string(rune('a'+i%26))+string(rune(i)))
+	for i := 0; i < transientMax; i++ {
+		if tr.failing(1, "/p"+string(rune('A'+i%26))+string(rune(0x100+i))) {
+			t.Fatalf("object %d expired while the table had room", i)
+		}
 	}
-	if len(tr.since) > transientMax {
-		t.Errorf("%d objects tracked, bound %d", len(tr.since), transientMax)
+	if len(tr.since) != transientMax {
+		t.Fatalf("%d objects tracked, want %d", len(tr.since), transientMax)
+	}
+	if !tr.failing(2, "/new") {
+		t.Error("a new object in a full table must answer IO, not JUKEBOX")
+	}
+	if len(tr.since) != transientMax {
+		t.Errorf("the table grew to %d", len(tr.since))
+	}
+	if tr.failing(1, "/p"+string(rune('A'))+string(rune(0x100))) {
+		t.Error("a tracked object lost its window in a full table")
+	}
+	tr.recovered(1, "/p"+string(rune('A'))+string(rune(0x100)))
+	if tr.failing(2, "/new") {
+		t.Error("a slot was freed, so a new object is tracked again")
+	}
+	for i := 0; i < transientMax; i++ {
+		tr.recovered(1, "/p"+string(rune('A'+i%26))+string(rune(0x100+i)))
+	}
+	tr.recovered(2, "/new")
+	if tr.n.Load() != 0 || len(tr.since) != 0 {
+		t.Errorf("after every recovery: count %d, len %d", tr.n.Load(), len(tr.since))
+	}
+}
+
+// The locked path (what every successful read cost before the fast path),
+// for comparison with the benchmark below it.
+func BenchmarkTransientRecoveredSomethingFailing(b *testing.B) {
+	var tr transients
+	tr.failing(1, "/other")
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		tr.recovered(1, "/f")
+	}
+}
+
+func BenchmarkTransientRecoveredNothingFailing(b *testing.B) {
+	var tr transients
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		tr.recovered(1, "/f")
 	}
 }

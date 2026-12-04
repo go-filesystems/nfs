@@ -751,6 +751,12 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 	}
 	// Whether the moved object is a directory decides how its handles follow it.
 	moved, movedSt := s.attrFor(fromE, fromFull)
+	if movedSt == StatusJukebox || movedSt == StatusIO {
+		// The object's identity cannot be read now: renaming it would drop the
+		// row that keeps its handle, and the object would be STALE while live.
+		// The client retries (or, past the window, gets the I/O error).
+		return renameFail(movedSt, fromBefore, toBefore, StatusOK, toBeforeSt)
+	}
 	if err := fromE.fs.Rename(fromFull, toFull); err != nil {
 		return renameFail(statusFor(err, StatusIO), fromBefore, toBefore, StatusOK, toBeforeSt)
 	}

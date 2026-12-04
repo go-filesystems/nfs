@@ -183,14 +183,21 @@ func TestSetHandleKeyRefusals(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ln) }()
 	defer func() { s.Close(); <-done }()
-	// Serve marks the server started before it accepts; wait for that by
-	// connecting once.
-	if c, err := net.Dial("tcp", ln.Addr().String()); err == nil {
-		c.Close()
-	}
+	// Serve marks the server started when its goroutine runs, and a connection
+	// made after Listen can be accepted before that: the kernel completes the
+	// handshake on its own. So wait for the mark itself, by asking until the
+	// refusal comes (a key set before it is replaced by the next one).
 	key, _ := nfs.NewHandleKey()
-	if err := s.SetHandleKey(key); !errors.Is(err, nfs.ErrServing) {
-		t.Fatalf("SetHandleKey while serving = %v, want ErrServing", err)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := s.SetHandleKey(key)
+		if errors.Is(err, nfs.ErrServing) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("SetHandleKey while serving = %v, want ErrServing", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

@@ -81,6 +81,9 @@ type Server struct {
 	// transient tracks how long each object has been failing to give an
 	// identity. See [transientWindow].
 	transient transients
+	// transientStat is the same for a Stat that failed with an error nothing
+	// classifies.
+	transientStat transients
 	// start is the timestamp reported for every file's atime/mtime/ctime
 	// until a driver can report real ones. See [attrFor].
 	start uint32

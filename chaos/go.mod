@@ -12,7 +12,7 @@ replace github.com/go-filesystems/nfs => ../
 require (
 	github.com/go-filesystems/interface v0.6.0
 	github.com/go-filesystems/nfs v0.0.0-00010101000000-000000000000
-	github.com/go-filesystems/osfs v0.4.1-0.20261204055726-17536ff7379a
+	github.com/go-filesystems/osfs v0.5.0
 )
 
 require (
