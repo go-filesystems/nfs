@@ -258,6 +258,11 @@ func TestDispatcherBoundsEveryJukebox(t *testing.T) {
 // parse reads one non-test source file of the package.
 func parse(t *testing.T, name string) *ast.File {
 	t.Helper()
+	if _, err := os.Stat(name); errors.Is(err, fs.ErrNotExist) {
+		// An emulated target runs the test binary away from the sources; the
+		// native jobs of the same CI read them.
+		t.Skipf("%s is not beside the test binary", name)
+	}
 	f, err := parser.ParseFile(token.NewFileSet(), name, nil, 0)
 	if err != nil {
 		t.Fatal(err)
