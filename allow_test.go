@@ -32,9 +32,13 @@ func TestAnUnauthenticatedCallerIsRefusedARestrictedExport(t *testing.T) {
 	})); err != nil {
 		t.Fatal(err)
 	}
-	h := s.handles.Handle(s.byPath["/private"].id, "/")
+	root, rootSt := s.attrFor(s.byPath["/private"], "/")
+	if rootSt != StatusOK {
+		t.Fatalf("attrFor(/) = %v", rootSt)
+	}
+	h := s.handles.Handle(s.byPath["/private"].id, "/", root.obj)
 
-	e, _, st, garbage := s.fhArg(callFor(t, "", h))
+	e, _, _, st, garbage := s.fhArg(callFor(t, "", h))
 	if garbage {
 		t.Fatal("the handle did not decode")
 	}
@@ -46,7 +50,7 @@ func TestAnUnauthenticatedCallerIsRefusedARestrictedExport(t *testing.T) {
 	}
 
 	// And the person it is for gets through.
-	e, _, st, _ = s.fhArg(callFor(t, "alice@REALM", h))
+	e, _, _, st, _ = s.fhArg(callFor(t, "alice@REALM", h))
 	if st != StatusOK || e == nil {
 		t.Errorf("alice got %v", st)
 	}

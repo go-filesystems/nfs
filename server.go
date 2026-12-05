@@ -1,11 +1,13 @@
 package nfs
 
 import (
+	"bytes"
 	"crypto/tls"
 	"errors"
 	"io/fs"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -65,9 +67,23 @@ type export struct {
 	allow func(c *rpc.Call) (read, write bool)
 	// requireTLS refuses calls that did not arrive over TLS. See [RequireTLS].
 	requireTLS bool
+	// ident is the export's identity, mixed into its id. See [ExportIdentity].
+	ident []byte
 	// lastWalk is when [Server.rediscover] last walked this export. It is
 	// guarded by [Server.fsmu], which every walk holds.
 	lastWalk time.Time
+	// lastWalkIO is true when that walk found nothing but met an entry
+	// answering I/O, so a call inside the rate limit answers I/O too, never
+	// STALE. Guarded like lastWalk.
+	lastWalkIO bool
+	// lastWalkEvicted is the handle table's eviction count when that walk
+	// ended. The cached STALE holds only while no row has been evicted since:
+	// an eviction may have dropped the live handle the walk had read.
+	lastWalkEvicted uint64
+	// evictWalked is true when the walk at lastWalk was the one extra walk an
+	// eviction is allowed to cause inside the interval; a further eviction
+	// inside it answers JUKEBOX, not another walk. Guarded like lastWalk.
+	evictWalked bool
 }
 
 // Server is an NFSv3 and MOUNTv3 server.
@@ -75,6 +91,12 @@ type export struct {
 // The zero value is not usable; call [New].
 type Server struct {
 	handles *handleStore
+	// transient tracks how long each object has been failing to give an
+	// identity. See [transientWindow].
+	transient transients
+	// transientStat is the same for a Stat that failed with an error nothing
+	// classifies.
+	transientStat transients
 	// start is the timestamp reported for every file's atime/mtime/ctime
 	// until a driver can report real ones. See [attrFor].
 	start uint32
@@ -92,6 +114,10 @@ type Server struct {
 	// overlapping ones apart.
 	fsmu *inflight.FSLock
 
+	// renameMu keeps a RENAME from running between a procedure's handle
+	// resolution and its first use of the path; see nfsProgram.
+	renameMu sync.RWMutex
+
 	mu      sync.Mutex
 	byPath  map[string]*export
 	byID    map[uint64]*export
@@ -106,6 +132,22 @@ type ExportOption func(*export)
 // most of what this module is pointed at is a forensic or build artefact,
 // and an accidental write to one is unrecoverable.
 func ReadWrite() ExportOption { return func(e *export) { e.ro = false } }
+
+// ExportIdentity names the filesystem an export publishes, beyond its path:
+// it is mixed into the export id every handle carries, so that an export
+// deleted and created again under the same name, over another filesystem,
+// refuses the handles of the first one (NFS3ERR_STALE, RFC 1813 §2.5) instead
+// of finding in it whatever sits at the same paths.
+//
+// A caller that recreates exports passes a nonce drawn when the export is
+// created and kept for as long as it lives, such as a per-share creation
+// token; the same value must be given again to keep the handles of a
+// restarted server working. It is copied. An export that gives none is
+// identified by its path alone, as before. An empty id is no identity.
+func ExportIdentity(id []byte) ExportOption {
+	c := bytes.Clone(id)
+	return func(e *export) { e.ident = c }
+}
 
 // DefaultMaxFallbackRead is the largest file a READ loads whole, through
 // ReadFile, from a driver that has no OpenFile (64 MiB).
@@ -227,10 +269,10 @@ func (s *Server) Export(path string, fsys filesystem.Filesystem, opts ...ExportO
 	if _, dup := s.byPath[path]; dup {
 		return ErrExportExists
 	}
-	e.id = s.handles.exportID(path)
+	e.id = s.handles.exportID(path, e.ident)
 	if _, dup := s.byID[e.id]; dup {
 		// Two export paths whose keyed 64-bit hashes collide. Not a thing
-		// that happens, and refused rather than aliased if it ever does.
+		// that happens, and refused if it ever does.
 		return ErrExportExists
 	}
 	s.byPath[path] = e
@@ -273,7 +315,7 @@ func (s *Server) SetHandleKey(key []byte) error {
 	s.handles = newHandleStoreWith(key, s.handles.epoch)
 	s.byID = make(map[uint64]*export, len(s.byPath))
 	for _, e := range s.byPath {
-		e.id = s.handles.exportID(e.path)
+		e.id = s.handles.exportID(e.path, e.ident)
 		s.byID[e.id] = e
 	}
 	return nil
@@ -430,6 +472,9 @@ var substringStatus = []struct {
 	{"not found", StatusNoEnt},
 	{"no such", StatusNoEnt},
 	{"does not exist", StatusNoEnt},
+	// os.Root refuses a name that leaves the root: nothing is there for the
+	// export, and it is not a failure of the moment.
+	{"path escapes", StatusNoEnt},
 	{"not a directory", StatusNotDir},
 	{"is a directory", StatusIsDir},
 	{"not a regular file", StatusInval},
@@ -438,11 +483,77 @@ var substringStatus = []struct {
 	{"read-only", StatusROFS},
 	{"already exists", StatusExist},
 	{"no space", StatusNoSpc},
-	{"too many", StatusMLink},
+	{"too many links", StatusMLink},
 }
+
+// errorText is the text of err without the words a driver or a client put
+// around it: a path error, a link error or a fmt.Errorf("...%q: %w") wrapper
+// carries a name a client chose in its own text, so only the innermost error of
+// the chain is read (the cause, which is the one thing the driver did not
+// compose from a client's name). A name such as "/not found" must not turn a
+// checksum failure into NOENT. An error that wraps nothing is read whole: that
+// is all the text a driver without sentinels offers, and it is the one place
+// this module still reads words (see substringStatus).
+//
+// An error that wraps several (errors.Join, a fmt.Errorf with two %w) is not read
+// as the text it composed, which carries the name too: each branch is walked to
+// its own cause and the causes are read. What this cannot do, and no code here
+// can: a driver that puts a client's name into a LEAF it builds itself
+// (fmt.Errorf("%v: ...", name) or a bare Errorf) has made the name and the cause
+// one string; the leaf is read whole, which is all the text a driver without
+// sentinels offers. That is a driver bug, and the contract is pinned by
+// TestErrorTextReadsALeafWhole.
+//
+// The walk is bounded by errorDepth, shared by every branch: a driver error whose
+// Unwrap returns itself, or fans out, must not hold a request goroutine for ever.
+func errorText(err error) string {
+	budget := errorDepth
+	return errorLeaves(err, &budget)
+}
+
+// errorLeaves is errorText with the node budget shared by every branch.
+func errorLeaves(err error, budget *int) string {
+	for *budget > 0 {
+		*budget--
+		// One layer at a time: errors.As would walk the whole chain, and a
+		// chain that loops is the case this function must survive.
+		if pe, ok := err.(*fs.PathError); ok {
+			if pe.Err == nil {
+				return ""
+			}
+		}
+		if le, ok := err.(*os.LinkError); ok {
+			if le.Err == nil {
+				return ""
+			}
+		}
+		if m, ok := err.(interface{ Unwrap() []error }); ok {
+			parts := make([]string, 0, 2)
+			for _, c := range m.Unwrap() {
+				if c != nil {
+					parts = append(parts, errorLeaves(c, budget))
+				}
+			}
+			return strings.Join(parts, "; ")
+		}
+		next := errors.Unwrap(err)
+		if next == nil {
+			return err.Error()
+		}
+		err = next
+	}
+	// No cause within the bound: no text, so the fallback status stands.
+	return ""
+}
+
+// errorDepth is how many wrappers errorText looks through.
+const errorDepth = 64
 
 // statusFor maps a driver error to an nfsstat3, using fallback when nothing
 // matches.
+//
+// An error whose chain loops makes errors.Is below spin before errorText is
+// reached (errorDepth cannot help there): a driver bug, accepted.
 func statusFor(err error, fallback Status) Status {
 	if err == nil {
 		return StatusOK
@@ -462,8 +573,20 @@ func statusFor(err error, fallback Status) Status {
 		return StatusDQuot
 	case errors.Is(err, errNoSpace):
 		return StatusNoSpc
+	case errors.Is(err, errProcFiles), errors.Is(err, errProcFilesAlt), errors.Is(err, errSysFiles):
+		// Descriptor exhaustion is a condition of the moment: RFC 1813 gives
+		// JUKEBOX for "try again later", and no table below may turn the words
+		// "too many open files" into a link count.
+		return StatusJukebox
 	}
-	low := strings.ToLower(err.Error())
+	// An error that carries an errno is classified by the errno's own text; the
+	// words of a driver around it (a path a client chose) decide nothing. Only
+	// an error with no errno, which is all Plan 9 has, is read as text.
+	text, ok := errnoText(err)
+	if !ok {
+		text = errorText(err)
+	}
+	low := strings.ToLower(text)
 	for _, m := range substringStatus {
 		if strings.Contains(low, m.frag) {
 			return m.status
@@ -629,4 +752,18 @@ func (s *Server) mayWrite(c *rpc.Call, e *export) bool {
 	}
 	_, w := e.permits(c)
 	return w
+}
+
+// liveStatus is statusFor for a failure met while deciding whether an object is
+// there. ⛔ Only the error's own identity may say "not there": errors.Is
+// fs.ErrNotExist. A status that statusFor took from the WORDS of the error
+// (a driver that words the client's path into its own error, a name such as
+// "not found") is never NOENT here, because NOENT on a handle becomes STALE and
+// a client drops a live object; it falls to fallback instead.
+func liveStatus(err error, fallback Status) Status {
+	st := statusFor(err, fallback)
+	if st == StatusNoEnt && !errors.Is(err, fs.ErrNotExist) {
+		return fallback
+	}
+	return st
 }

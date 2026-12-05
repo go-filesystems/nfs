@@ -94,6 +94,7 @@ const (
 const (
 	mountOK        uint32 = 0
 	mountErrNoEnt  uint32 = 2
+	mountErrIO     uint32 = 5
 	mountErrAccess uint32 = 13
 	mountErrInval  uint32 = 22
 )

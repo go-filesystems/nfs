@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 
 	"github.com/go-filesystems/nfs"
 	"github.com/go-filesystems/nfs/xdr"
@@ -68,6 +69,11 @@ func (w *wire) raw(msg []byte) []byte {
 	binary.BigEndian.PutUint32(hdr[:], 0x8000_0000|uint32(len(msg)))
 	if _, err := w.conn.Write(append(hdr[:], msg...)); err != nil {
 		w.t.Fatalf("write: %v", err)
+	}
+	// A server that never answers fails the test, it does not hang the suite
+	// (a mutant that deadlocks the server must read as a red, not as a hang).
+	if err := w.conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		w.t.Fatalf("read deadline: %v", err)
 	}
 	var rh [4]byte
 	if _, err := io.ReadFull(w.conn, rh[:]); err != nil {

@@ -196,7 +196,7 @@ func wccFail(res *xdr.Encoder, st Status, after fattr, afterSt Status) {
 
 // SETATTR (RFC 1813 §3.2).
 func (s *Server) procSetAttr(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -223,7 +223,7 @@ func (s *Server) procSetAttr(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, beforeSt := s.attrFor(e, path)
+	before, beforeSt := s.attrOf(e, path, obj)
 	if beforeSt != StatusOK {
 		wccFail(c.Res, beforeSt, fattr{}, beforeSt)
 		return rpc.StatusSuccess
@@ -270,7 +270,7 @@ func (s *Server) procSetAttr(c *rpc.Call) rpc.Status {
 // driver can do, and because a correct slow answer beats NFS3ERR_NOTSUPP; it
 // is not kept because it is acceptable.
 func (s *Server) procWrite(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -307,7 +307,7 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, beforeSt := s.attrFor(e, path)
+	before, beforeSt := s.attrOf(e, path, obj)
 	if beforeSt != StatusOK {
 		wccFail(c.Res, beforeSt, fattr{}, beforeSt)
 		return rpc.StatusSuccess
@@ -446,21 +446,29 @@ func (s *Server) writeAt(e *export, path string, off uint64, data []byte, perm o
 
 // createReply encodes the shared tail of CREATE, MKDIR and SYMLINK.
 func (s *Server) createReply(c *rpc.Call, e *export, dir, full string, before fattr, beforeOK bool) {
-	obj, objSt := s.attrFor(e, full)
+	na, naSt := s.attrFor(e, full)
 	dirAfter, dirAfterSt := s.attrFor(e, dir)
-	h := s.handles.Handle(e.id, full)
 	c.Res.Uint32(uint32(StatusOK))
-	c.Res.Bool(true)
-	c.Res.Opaque(h)
-	encodePostOp(c.Res, obj, objSt)
+	if naSt != StatusOK {
+		// The object was made, but its identity could not be read just now
+		// (na.obj is zero): a handle minted from it would be stale for ever.
+		// No handle and no attributes make the client LOOKUP the name, which
+		// answers JUKEBOX or the real handle.
+		c.Res.Bool(false)
+		c.Res.Bool(false)
+	} else {
+		c.Res.Bool(true)
+		c.Res.Opaque(s.handles.Handle(e.id, full, na.obj))
+		encodePostOp(c.Res, na, naSt)
+	}
 	encodeWcc(c.Res, before, beforeOK, dirAfter, dirAfterSt)
 }
 
 // mutablePrologue performs the checks every creating procedure shares.
 //
 // The caller must hold [Server.fsmu].
-func (s *Server) mutablePrologue(c *rpc.Call, e *export, dir string) (before fattr, st Status) {
-	before, st = s.attrFor(e, dir)
+func (s *Server) mutablePrologue(c *rpc.Call, e *export, dir string, dirObj objID) (before fattr, st Status) {
+	before, st = s.attrOf(e, dir, dirObj)
 	if st != StatusOK {
 		return fattr{}, st
 	}
@@ -475,7 +483,7 @@ func (s *Server) mutablePrologue(c *rpc.Call, e *export, dir string) (before fat
 
 // CREATE (RFC 1813 §3.8).
 func (s *Server) procCreate(c *rpc.Call) rpc.Status {
-	e, dir, full, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, full, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -508,12 +516,14 @@ func (s *Server) procCreate(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, st := s.mutablePrologue(c, e, dir)
+	before, st := s.mutablePrologue(c, e, dir, dirObj)
 	if st != StatusOK {
 		wccFail(c.Res, st, before, StatusOK)
 		return rpc.StatusSuccess
 	}
+	existed := false
 	if _, err := e.fs.Stat(full); err == nil {
+		existed = true
 		if how == createGuarded {
 			wccFail(c.Res, StatusExist, before, StatusOK)
 			return rpc.StatusSuccess
@@ -523,13 +533,18 @@ func (s *Server) procCreate(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
+	// An UNCHECKED create over an existing file truncates the same object; only
+	// a new file is a new identity.
+	if !existed {
+		s.handles.gens.forget(e.id, full)
+	}
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
 }
 
 // MKDIR (RFC 1813 §3.9).
 func (s *Server) procMkdir(c *rpc.Call) rpc.Status {
-	e, dir, full, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, full, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -543,7 +558,7 @@ func (s *Server) procMkdir(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, st := s.mutablePrologue(c, e, dir)
+	before, st := s.mutablePrologue(c, e, dir, dirObj)
 	if st != StatusOK {
 		wccFail(c.Res, st, before, StatusOK)
 		return rpc.StatusSuccess
@@ -556,13 +571,14 @@ func (s *Server) procMkdir(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
+	s.handles.gens.forget(e.id, full)
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
 }
 
 // SYMLINK (RFC 1813 §3.10).
 func (s *Server) procSymlink(c *rpc.Call) rpc.Status {
-	e, dir, full, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, full, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -579,7 +595,7 @@ func (s *Server) procSymlink(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, st := s.mutablePrologue(c, e, dir)
+	before, st := s.mutablePrologue(c, e, dir, dirObj)
 	if st != StatusOK {
 		wccFail(c.Res, st, before, StatusOK)
 		return rpc.StatusSuccess
@@ -593,6 +609,7 @@ func (s *Server) procSymlink(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
+	s.handles.gens.forget(e.id, full)
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
 }
@@ -604,7 +621,7 @@ func (s *Server) procSymlink(c *rpc.Call) rpc.Status {
 // regular file — which is what a client would otherwise have to discover by
 // reading back something that is not a device.
 func (s *Server) procMknod(c *rpc.Call) rpc.Status {
-	e, dir, _, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, _, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -613,8 +630,12 @@ func (s *Server) procMknod(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	before, beforeSt := s.attrFor(e, dir)
+	before, beforeSt := s.attrOf(e, dir, dirObj)
 	s.fsmu.Unlock()
+	if beforeSt == StatusStale {
+		wccFail(c.Res, StatusStale, fattr{}, StatusStale)
+		return rpc.StatusSuccess
+	}
 	wccFail(c.Res, StatusNotSupp, before, beforeSt)
 	return rpc.StatusSuccess
 }
@@ -622,7 +643,7 @@ func (s *Server) procMknod(c *rpc.Call) rpc.Status {
 // removeCommon backs REMOVE and RMDIR, which differ only in which driver call
 // they make and which type they insist on.
 func (s *Server) removeCommon(c *rpc.Call, wantDir bool) rpc.Status {
-	e, dir, full, st, garbage := s.dirOpArg(c)
+	e, dir, dirObj, full, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -632,7 +653,7 @@ func (s *Server) removeCommon(c *rpc.Call, wantDir bool) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, st := s.mutablePrologue(c, e, dir)
+	before, st := s.mutablePrologue(c, e, dir, dirObj)
 	if st != StatusOK {
 		wccFail(c.Res, st, before, StatusOK)
 		return rpc.StatusSuccess
@@ -674,6 +695,7 @@ func (s *Server) removeCommon(c *rpc.Call, wantDir bool) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
+	s.handles.gens.forget(e.id, full)
 	after, afterSt := s.attrFor(e, dir)
 	c.Res.Uint32(uint32(StatusOK))
 	encodeWcc(c.Res, before, true, after, afterSt)
@@ -688,11 +710,11 @@ func (s *Server) procRmdir(c *rpc.Call) rpc.Status { return s.removeCommon(c, tr
 
 // RENAME (RFC 1813 §3.14).
 func (s *Server) procRename(c *rpc.Call) rpc.Status {
-	fromE, fromDir, fromFull, st, garbage := s.dirOpArg(c)
+	fromE, fromDir, fromObj, fromFull, st, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
-	toE, toDir, toFull, st2, garbage := s.dirOpArg(c)
+	toE, toDir, toObj, toFull, st2, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -719,14 +741,27 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	fromBefore, st := s.mutablePrologue(c, fromE, fromDir)
+	fromBefore, st := s.mutablePrologue(c, fromE, fromDir, fromObj)
 	if st != StatusOK {
 		return renameFail(st, fromBefore, fattr{}, StatusOK, StatusNoEnt)
 	}
-	toBefore, toBeforeSt := s.attrFor(toE, toDir)
+	toBefore, toBeforeSt := s.attrOf(toE, toDir, toObj)
+	if toBeforeSt == StatusStale {
+		return renameFail(StatusStale, fromBefore, fattr{}, StatusOK, StatusNoEnt)
+	}
+	// Whether the moved object is a directory decides how its handles follow it.
+	moved, movedSt := s.attrFor(fromE, fromFull)
+	if movedSt != StatusOK {
+		// The object cannot be read now (a transient identity error, or any
+		// other refusal): renaming it would move its rows without knowing what
+		// it is, and its handle would be STALE while the object lives. The
+		// client retries (or, past the window, gets the I/O error).
+		return renameFail(movedSt, fromBefore, toBefore, StatusOK, toBeforeSt)
+	}
 	if err := fromE.fs.Rename(fromFull, toFull); err != nil {
 		return renameFail(statusFor(err, StatusIO), fromBefore, toBefore, StatusOK, toBeforeSt)
 	}
+	s.handles.rename(fromE.id, fromFull, toFull, movedSt == StatusOK && moved.ftype == ftypeDir, moved.obj, true)
 	fromAfter, fromAfterSt := s.attrFor(fromE, fromDir)
 	toAfter, toAfterSt := s.attrFor(toE, toDir)
 	c.Res.Uint32(uint32(StatusOK))
@@ -737,11 +772,11 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 
 // LINK (RFC 1813 §3.15).
 func (s *Server) procLink(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, srcObj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
-	linkE, linkDir, linkFull, st2, garbage := s.dirOpArg(c)
+	linkE, linkDir, linkDirObj, linkFull, st2, garbage := s.dirOpArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -757,8 +792,8 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	obj, objSt := s.attrFor(e, path)
-	before, st := s.mutablePrologue(c, linkE, linkDir)
+	obj, objSt := s.attrOf(e, path, srcObj)
+	before, st := s.mutablePrologue(c, linkE, linkDir, linkDirObj)
 	linkFailure := func(st Status) rpc.Status {
 		c.Res.Uint32(uint32(st))
 		encodePostOp(c.Res, obj, objSt)
@@ -767,6 +802,9 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	}
 	if st != StatusOK {
 		return linkFailure(st)
+	}
+	if objSt != StatusOK {
+		return linkFailure(objSt)
 	}
 	if e != linkE {
 		return linkFailure(StatusXDev)
@@ -778,6 +816,7 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	if err := hl.Link(path, linkFull); err != nil {
 		return linkFailure(statusFor(err, StatusIO))
 	}
+	s.handles.gens.forget(e.id, linkFull)
 	obj, objSt = s.attrFor(e, path)
 	after, afterSt := s.attrFor(linkE, linkDir)
 	c.Res.Uint32(uint32(StatusOK))
@@ -793,7 +832,7 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 // implemented rather than left PROC_UNAVAIL: a client that cannot commit will
 // keep retrying and never consider a file durable.
 func (s *Server) procCommit(c *rpc.Call) rpc.Status {
-	e, path, st, garbage := s.fhArg(c)
+	e, path, obj, st, garbage := s.fhArg(c)
 	if garbage {
 		return rpc.StatusGarbageArgs
 	}
@@ -808,7 +847,7 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrFor(e, path)
+	a, aSt := s.attrOf(e, path, obj)
 	var syncErr error
 	if vs, ok := e.fs.(volumeSyncer); ok && aSt == StatusOK && s.mayWrite(c, e) {
 		// What an UNSTABLE WRITE left in the driver (see procWrite) goes to the
