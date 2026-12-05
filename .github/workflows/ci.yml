@@ -242,6 +242,16 @@ jobs:
             GOOS=${target%/*} GOARCH=${target#*/} go build -mod=mod ./...
             echo "ok $target"
           done
+      - name: Compile the tests for the platforms they do not run on
+        working-directory: nfs
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          set -euo pipefail
+          for target in windows/amd64 windows/arm64 plan9/amd64; do
+            GOOS=${target%/*} GOARCH=${target#*/} go test -c -mod=mod -o /dev/null .
+            echo "ok tests $target"
+          done
 
   # ----------------------------------------------------------------------
   # chaos — the data-integrity and chaos harness (chaos/README.md). It is its

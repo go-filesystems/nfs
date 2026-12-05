@@ -257,7 +257,7 @@ func TestNameInAPlainErrorDoesNotChooseTheReplyCode(t *testing.T) {
 		}
 	}
 	// The errno itself still classifies, with no sentinel behind it.
-	if got := statusFor(fmt.Errorf("x: %w", syscall.EROFS), StatusIO); got != StatusROFS {
+	if got := statusFor(fmt.Errorf("x: %w", readOnlyErr()), StatusIO); got != StatusROFS {
 		t.Errorf("EROFS: %v", got)
 	}
 	// An error with no errno is still read as text, last resort.
