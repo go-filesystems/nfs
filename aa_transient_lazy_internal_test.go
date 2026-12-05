@@ -25,14 +25,14 @@ func TestTransientLazyTableIsKept(t *testing.T) {
 	if tr.since == nil || tr.n.Load() != 1 {
 		t.Fatal("the first failure did not build the table")
 	}
-	first := tr.since[transientKey{1, "/a"}]
+	first := tr.since[keyOf(1, "/a")]
 	if first.first.IsZero() {
 		t.Fatal("the first failure was not recorded")
 	}
 	if tr.failing(1, "/b") {
 		t.Error("another object expired")
 	}
-	if tr.n.Load() != 2 || tr.since[transientKey{1, "/a"}] != first {
+	if tr.n.Load() != 2 || tr.since[keyOf(1, "/a")] != first {
 		t.Error("a later failure lost or changed an entry")
 	}
 }

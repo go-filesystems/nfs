@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"crypto/sha256"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -28,9 +29,17 @@ const transientMax = 1024
 // transientClock is the clock the window is read from; a test replaces it.
 var transientClock = time.Now
 
+// transientKey is a fixed-size key: the table holds a digest of what failed,
+// never the bytes themselves, so no caller can make it keep a name of any
+// length (a client's name reaches it before the name limit is checked).
 type transientKey struct {
 	export uint64
-	path   string
+	sum    [sha256.Size]byte
+}
+
+// keyOf is the only way a key is made.
+func keyOf(export uint64, path string) transientKey {
+	return transientKey{export, sha256.Sum256([]byte(path))}
 }
 
 // transientSpan is when an object first failed in the current run of failures,
@@ -55,7 +64,7 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	k := transientKey{export, path}
+	k := keyOf(export, path)
 	sp, ok := t.since[k]
 	if ok && now.Sub(sp.last) > transientForget {
 		ok = false
@@ -96,7 +105,7 @@ func (t *transients) recovered(export uint64, path string) {
 		return
 	}
 	t.mu.Lock()
-	delete(t.since, transientKey{export, path})
+	delete(t.since, keyOf(export, path))
 	t.n.Store(int64(len(t.since)))
 	t.mu.Unlock()
 }

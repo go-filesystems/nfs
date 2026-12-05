@@ -34,7 +34,7 @@ func TestTransientRunUnseenForTheWindowStartsAgain(t *testing.T) {
 	if tr.failing(1, "/f") {
 		t.Fatal("a failure after a gap longer than the forget time was taken for an old one")
 	}
-	if got := tr.since[transientKey{1, "/f"}]; !got.first.Equal(now) {
+	if got := tr.since[keyOf(1, "/f")]; !got.first.Equal(now) {
 		t.Errorf("the run was not restarted: first=%v now=%v", got.first, now)
 	}
 	now = now.Add(20 * time.Second)
