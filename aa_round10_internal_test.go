@@ -105,3 +105,37 @@ func TestTransientWatermarkKeepsTheOldestFirst(t *testing.T) {
 		t.Errorf("watermark moved to %v, want the oldest first %v", tr.overflowFirst, start)
 	}
 }
+
+// Round 10, item 2: the rate limit holds on a full table. Every mint there
+// evicts, so a client replaying an old handle must not make a walk per request:
+// after the first walk, one more is allowed for the eviction, and every other
+// replay inside the interval is answered JUKEBOX without walking.
+func TestRediscoverRateLimitHoldsOnAFullTable(t *testing.T) {
+	walks := 0
+	fsys := statFailFS{treeFS: treeFS{dirs: twoTree()}, bad: map[string]error{}, walks: &walks}
+	b, e, _, _ := twoOf(t, fsys, "/a/f", "/b/g")
+	b.handles.max = 5
+	var nobody handleID
+	jukebox := 0
+	for i := 0; i < 40; i++ {
+		for j := 0; j < 5; j++ { // other traffic: every mint evicts
+			b.handles.learn(e.id+1, "/o"+strconv.Itoa(i)+"/"+strconv.Itoa(j), objID{})
+		}
+		if _, st := b.rediscoverSt(e, nobody); st == StatusJukebox {
+			jukebox++
+		}
+	}
+	if walks > 2 {
+		t.Errorf("%d walks for 40 replays inside the interval, want at most 2", walks)
+	}
+	if jukebox < 38 {
+		t.Errorf("%d replays answered JUKEBOX, want the rest after the walks", jukebox)
+	}
+	// Past the interval the next replay walks again.
+	e.lastWalk = e.lastWalk.Add(-2 * rediscoverInterval)
+	before := walks
+	b.rediscoverSt(e, nobody)
+	if walks != before+1 {
+		t.Errorf("past the interval: %d walks, want 1", walks-before)
+	}
+}

@@ -382,7 +382,7 @@ func TestJukeboxIsProducedOnlyWhereItIsBounded(t *testing.T) {
 		"attrForWith":    1, // Stat and Times, each through bound
 		"attrFromStat":   1, // the Times read of a Stat in hand, through bound
 		"objectOf":       1, // the identity read, through bound
-		"rediscoverSt":   1, // the walk's own verdict (its entries are bounded)
+		"rediscoverSt":   2, // the walk's own verdict (its entries are bounded), and the replay an eviction already had its extra walk for (bounded by jukeboxBounded, keyed by the handle)
 		"jukeboxBounded": 1, // the dispatcher wrapper
 	}
 	got := map[string]int{}

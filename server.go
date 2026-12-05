@@ -80,6 +80,10 @@ type export struct {
 	// ended. The cached STALE holds only while no row has been evicted since:
 	// an eviction may have dropped the live handle the walk had read.
 	lastWalkEvicted uint64
+	// evictWalked is true when the walk at lastWalk was the one extra walk an
+	// eviction is allowed to cause inside the interval; a further eviction
+	// inside it answers JUKEBOX, not another walk. Guarded like lastWalk.
+	evictWalked bool
 }
 
 // Server is an NFSv3 and MOUNTv3 server.

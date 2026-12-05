@@ -601,16 +601,29 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 		return k.path, StatusOK
 	}
 	now := time.Now()
-	// The rate limit answers from the last walk only while the table has not
+	// The rate limit holds in every case. Inside the interval the last walk's
+	// verdict is repeated, except that STALE is not trusted once the table has
 	// evicted a row since: an eviction may have dropped the very handle that
-	// walk read, and a live handle must not be told STALE for it.
-	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval &&
-		(e.lastWalkIO || s.handles.evicted.Load() == e.lastWalkEvicted) {
-		if e.lastWalkIO {
+	// walk read, and a live handle must not be told STALE for it. That one
+	// verdict is re-checked by ONE more walk per interval (evictWalked); past it,
+	// whatever the table does, the answer is JUKEBOX (nothing is concluded, the
+	// client retries, bounded by [transients.bound]) and the next walk waits for
+	// the interval. A client replaying an old handle on a full table, where every
+	// mint evicts, therefore costs at most two walks per interval, never one per
+	// request.
+	extra := false
+	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval {
+		switch {
+		case e.lastWalkIO:
 			return "", StatusIO
+		case s.handles.evicted.Load() == e.lastWalkEvicted:
+			return "", StatusStale
+		case e.evictWalked:
+			return "", StatusJukebox
 		}
-		return "", StatusStale
+		extra = true
 	}
+	e.evictWalked = extra
 	e.lastWalk = now
 	e.lastWalkIO = false
 	found := ""
