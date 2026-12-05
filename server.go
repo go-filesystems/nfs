@@ -494,9 +494,15 @@ func errorText(err error) string {
 	for {
 		var pe *fs.PathError
 		var le *os.LinkError
-		switch {
-		case errors.As(err, &pe) && pe.Err == nil, errors.As(err, &le) && le.Err == nil:
-			return ""
+		if errors.As(err, &pe) {
+			if pe.Err == nil {
+				return ""
+			}
+		}
+		if errors.As(err, &le) {
+			if le.Err == nil {
+				return ""
+			}
 		}
 		next := errors.Unwrap(err)
 		if next == nil {
