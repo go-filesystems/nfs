@@ -513,7 +513,8 @@ func errorText(err error) string {
 		}
 		err = next
 	}
-	return err.Error()
+	// No cause within the bound: no text, so the fallback status stands.
+	return ""
 }
 
 // errorDepth is how many wrappers errorText looks through.
