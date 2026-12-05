@@ -10,6 +10,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -219,6 +220,10 @@ type handleStore struct {
 	byID   map[handleID]*list.Element
 	byPath map[handleKey][]*list.Element
 	lru    *list.List
+	// evicted counts the rows dropped to make room (not those a RENAME or a
+	// removal dropped): a verdict drawn from what the table held is void once
+	// it moves.
+	evicted atomic.Uint64
 
 	// gens is the per-export generation of drivers that give no object
 	// identity; see gentable.go.
@@ -361,6 +366,7 @@ func (s *handleStore) learn(export uint64, path string, obj objID) handleID {
 	// max is at least 1 (see newHandleStoreWith), so Back is never nil here.
 	for len(s.byID) >= s.max {
 		s.unlink(s.lru.Back())
+		s.evicted.Add(1)
 	}
 	el := s.lru.PushFront(&handleEntry{id: id, k: k})
 	s.byID[id] = el
@@ -595,7 +601,11 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 		return k.path, StatusOK
 	}
 	now := time.Now()
-	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval {
+	// The rate limit answers from the last walk only while the table has not
+	// evicted a row since: an eviction may have dropped the very handle that
+	// walk read, and a live handle must not be told STALE for it.
+	if !e.lastWalk.IsZero() && now.Sub(e.lastWalk) < rediscoverInterval &&
+		(e.lastWalkIO || s.handles.evicted.Load() == e.lastWalkEvicted) {
 		if e.lastWalkIO {
 			return "", StatusIO
 		}
@@ -620,6 +630,7 @@ func (s *Server) rediscoverSt(e *export, id handleID) (string, Status) {
 		if damaged && !transient {
 			e.lastWalkIO = true
 		}
+		e.lastWalkEvicted = s.handles.evicted.Load()
 		if transient {
 			e.lastWalk = time.Time{}
 		}

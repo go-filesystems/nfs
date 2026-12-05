@@ -76,6 +76,10 @@ type export struct {
 	// answering I/O, so a call inside the rate limit answers I/O too, never
 	// STALE. Guarded like lastWalk.
 	lastWalkIO bool
+	// lastWalkEvicted is the handle table's eviction count when that walk
+	// ended. The cached STALE holds only while no row has been evicted since:
+	// an eviction may have dropped the live handle the walk had read.
+	lastWalkEvicted uint64
 }
 
 // Server is an NFSv3 and MOUNTv3 server.

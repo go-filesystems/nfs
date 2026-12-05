@@ -120,3 +120,28 @@ func TestTransientForgetEdgeIsExact(t *testing.T) {
 		t.Error("did not expire one nanosecond past the window")
 	}
 }
+
+// Round 9, Y1: an eviction voids the cached STALE. A complete walk, then the
+// table evicts the rows it read (another export mints handles), and the live
+// handle that was evicted is found again by a fresh walk, not told STALE.
+func TestEvictionVoidsTheCachedStale(t *testing.T) {
+	walks := 0
+	fsys := statFailFS{treeFS: treeFS{dirs: twoTree()}, bad: map[string]error{}, walks: &walks}
+	b, e, _, idG := twoOf(t, fsys, "/a/f", "/b/g")
+	b.handles.max = 5 // /, /a, /b, /a/f, /b/g
+	clockAt(t, 9_500_000)
+	var nobody handleID
+	if _, st := b.rediscoverSt(e, nobody); st != StatusStale {
+		t.Fatalf("a complete walk for nobody: %v, want STALE", st)
+	}
+	// Control: with no eviction the cached verdict holds inside the interval.
+	if _, st := b.rediscoverSt(e, nobody); st != StatusStale {
+		t.Fatalf("a repeated miss: %v, want the cached STALE", st)
+	}
+	for i := 0; i < 5; i++ {
+		b.handles.learn(e.id+1, "/other"+strconv.Itoa(i), objID{})
+	}
+	if p, st := b.rediscoverSt(e, idG); st != StatusOK || p != "/b/g" {
+		t.Errorf("a live handle after the table evicted its row: %q %v, want /b/g OK", p, st)
+	}
+}
