@@ -495,10 +495,26 @@ var substringStatus = []struct {
 // is all the text a driver without sentinels offers, and it is the one place
 // this module still reads words (see substringStatus).
 //
-// The walk is bounded by errorDepth: a driver error whose Unwrap returns itself
-// must not hold a request goroutine for ever.
+// An error that wraps several (errors.Join, a fmt.Errorf with two %w) is not read
+// as the text it composed, which carries the name too: each branch is walked to
+// its own cause and the causes are read. What this cannot do, and no code here
+// can: a driver that puts a client's name into a LEAF it builds itself
+// (fmt.Errorf("%v: ...", name) or a bare Errorf) has made the name and the cause
+// one string; the leaf is read whole, which is all the text a driver without
+// sentinels offers. That is a driver bug, and the contract is pinned by
+// TestErrorTextReadsALeafWhole.
+//
+// The walk is bounded by errorDepth, shared by every branch: a driver error whose
+// Unwrap returns itself, or fans out, must not hold a request goroutine for ever.
 func errorText(err error) string {
-	for range errorDepth {
+	budget := errorDepth
+	return errorLeaves(err, &budget)
+}
+
+// errorLeaves is errorText with the node budget shared by every branch.
+func errorLeaves(err error, budget *int) string {
+	for *budget > 0 {
+		*budget--
 		// One layer at a time: errors.As would walk the whole chain, and a
 		// chain that loops is the case this function must survive.
 		if pe, ok := err.(*fs.PathError); ok {
@@ -510,6 +526,15 @@ func errorText(err error) string {
 			if le.Err == nil {
 				return ""
 			}
+		}
+		if m, ok := err.(interface{ Unwrap() []error }); ok {
+			parts := make([]string, 0, 2)
+			for _, c := range m.Unwrap() {
+				if c != nil {
+					parts = append(parts, errorLeaves(c, budget))
+				}
+			}
+			return strings.Join(parts, "; ")
 		}
 		next := errors.Unwrap(err)
 		if next == nil {
@@ -526,6 +551,9 @@ const errorDepth = 64
 
 // statusFor maps a driver error to an nfsstat3, using fallback when nothing
 // matches.
+//
+// An error whose chain loops makes errors.Is below spin before errorText is
+// reached (errorDepth cannot help there): a driver bug, accepted.
 func statusFor(err error, fallback Status) Status {
 	if err == nil {
 		return StatusOK

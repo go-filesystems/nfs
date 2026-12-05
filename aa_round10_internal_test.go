@@ -1,7 +1,11 @@
 package nfs
 
 import (
+	"errors"
+	"fmt"
+	"io/fs"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -164,5 +168,80 @@ func TestCallerRefusalDoesNotClearAnotherCallersWindow(t *testing.T) {
 		if got := replyProc(s, procRead, fh, "", StatusJukebox); got != StatusIO {
 			t.Errorf("%v: the accepted caller got %v, want IO: a refused caller cleared its window", refusal, got)
 		}
+	}
+}
+
+// multiErr wraps several errors, as errors.Join and a two-%w Errorf do.
+type multiErr []error
+
+func (m multiErr) Error() string   { return "multi" }
+func (m multiErr) Unwrap() []error { return m }
+
+// Round 10, item 4: an error that wraps several is read through its causes, not
+// through the text it composed around a client's name.
+func TestErrorTextReadsTheCausesOfAMultiError(t *testing.T) {
+	sum, short := errors.New("checksum mismatch"), errors.New("short read")
+	for name, err := range map[string]error{
+		"two %w":   fmt.Errorf("open %q: %w %w", "/not found", sum, short),
+		"join":     errors.Join(&fs.PathError{Op: "open", Path: "/not found", Err: sum}, short),
+		"nil kid":  multiErr{nil, fmt.Errorf("%q: %w", "/no such", sum), short},
+		"nested":   fmt.Errorf("%q: %w", "/not found", errors.Join(sum, short)),
+		"deep two": fmt.Errorf("%q: %w %w", "/not found", fmt.Errorf("%q: %w", "/no such", sum), short),
+	} {
+		if got := errorText(err); got != "checksum mismatch; short read" && got != "checksum mismatch" {
+			t.Errorf("%s: text %q", name, got)
+		}
+		if got := statusFor(err, StatusIO); got != StatusIO {
+			t.Errorf("%s: a client's name decided the status: %v, want IO", name, got)
+		}
+	}
+	// An empty multi has no cause: no text.
+	if got := errorText(multiErr{}); got != "" {
+		t.Errorf("empty multi: %q", got)
+	}
+	// A cause that IS a sentinel text still classifies, whatever wraps it.
+	if got := statusFor(fmt.Errorf("%q: %w %w", "/x", errors.New("file not found"), sum), StatusIO); got != StatusNoEnt {
+		t.Errorf("a not-found cause among causes: %v, want NOENT", got)
+	}
+}
+
+// A multi-error that contains itself must not fan out without end: the budget of
+// errorDepth nodes is shared by every branch.
+func TestErrorTextBudgetIsSharedByEveryBranch(t *testing.T) {
+	m := &selfMulti{}
+	done := make(chan string, 1)
+	go func() { done <- errorText(m) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("errorText fanned out without end")
+	}
+	if m.calls.Load() > 4*errorDepth {
+		t.Errorf("%d Unwrap calls, want a bounded number", m.calls.Load())
+	}
+}
+
+type selfMulti struct{ calls atomic.Int64 }
+
+func (m *selfMulti) Error() string { return "self" }
+func (m *selfMulti) Unwrap() []error {
+	m.calls.Add(1)
+	return []error{m, m}
+}
+
+// The contract that cannot be improved, pinned: a leaf the driver built with a
+// client's name inside, by %v or a bare Errorf, is read whole, so its name can
+// say NOENT. Only a driver that wraps with %w (or a path error) keeps the name out.
+func TestErrorTextReadsALeafWhole(t *testing.T) {
+	for _, err := range []error{
+		fmt.Errorf("%v: failed", "/not found"),
+		fmt.Errorf("/not found"),
+	} {
+		if got := statusFor(err, StatusIO); got != StatusNoEnt {
+			t.Errorf("%v: %v, want NOENT (a leaf is read whole)", err, got)
+		}
+	}
+	if got := statusFor(fmt.Errorf("%q: %w", "/not found", errors.New("checksum mismatch")), StatusIO); got != StatusIO {
+		t.Errorf("a %%w wrapper: %v, want IO", got)
 	}
 }
