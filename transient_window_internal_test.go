@@ -34,7 +34,7 @@ func TestTransientRunUnseenForTheWindowStartsAgain(t *testing.T) {
 	if tr.failing(1, "/f") {
 		t.Fatal("a failure after a gap longer than the forget time was taken for an old one")
 	}
-	if got := tr.since[keyOf(1, "/f")]; !got.first.Equal(now) {
+	if got, _ := spanOf(&tr, 1, "/f"); !got.first.Equal(now) {
 		t.Errorf("the run was not restarted: first=%v now=%v", got.first, now)
 	}
 	now = now.Add(20 * time.Second)
@@ -47,24 +47,27 @@ func TestTransientRunUnseenForTheWindowStartsAgain(t *testing.T) {
 	}
 }
 
-// Runs nobody has seen for longer than the window are swept when the table is
-// full, so a full table of old runs does not refuse a new object.
-func TestTransientFullTableOfOldRunsIsSwept(t *testing.T) {
+// A full table makes room for a new object by dropping the one longest unseen,
+// whether its run is old or live: the new object gets its own window.
+func TestTransientFullTableMakesRoomForANewObject(t *testing.T) {
 	var tr transients
 	now := time.Unix(3_500_000, 0)
 	withClock(t, &now)
 	for i := 0; i < transientMax; i++ {
 		tr.failing(1, "/o"+strconv.Itoa(i))
+		now = now.Add(time.Millisecond)
 	}
-	if !tr.failing(1, "/new") {
-		t.Error("a full table of live runs accepted a new object")
-	}
-	now = now.Add(transientForget + time.Second)
 	if tr.failing(1, "/new") {
-		t.Error("a full table of old runs refused a new object")
+		t.Error("a full table of live runs refused a new object")
 	}
-	if n := tr.n.Load(); n != 1 {
-		t.Errorf("count after the sweep = %d, want 1", n)
+	if n := tr.n.Load(); n != transientMax {
+		t.Errorf("count after the eviction = %d, want %d", n, transientMax)
+	}
+	if _, ok := spanOf(&tr, 1, "/o0"); ok {
+		t.Error("the longest unseen object was kept")
+	}
+	if _, ok := spanOf(&tr, 1, "/o1"); !ok {
+		t.Error("an object seen later than the evicted one was dropped")
 	}
 }
 

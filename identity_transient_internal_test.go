@@ -2,6 +2,7 @@ package nfs
 
 import (
 	"errors"
+	"strconv"
 	"testing"
 	"time"
 
@@ -223,38 +224,72 @@ func TestRediscoverTransientIsBoundedByTheWindow(t *testing.T) {
 	}
 }
 
-// The table of tracked objects is bounded, and a full table is fail-safe: a new
-// failing object answers IO at once, a tracked one keeps its window, and a
-// recovery frees a slot.
+// The table of tracked objects is bounded, and a full table is fair: a new
+// failing object is tracked (it gets its own window) and the object longest
+// unseen makes room, the table never grows, and a recovery frees a slot.
 func TestTransientTableIsBounded(t *testing.T) {
 	var tr transients
+	now := time.Unix(4_400_000, 0)
+	withClock(t, &now)
+	name := func(i int) string { return "/p" + string(rune('A'+i%26)) + string(rune(0x100+i)) }
 	for i := 0; i < transientMax; i++ {
-		if tr.failing(1, "/p"+string(rune('A'+i%26))+string(rune(0x100+i))) {
+		if tr.failing(1, name(i)) {
 			t.Fatalf("object %d expired while the table had room", i)
+		}
+		now = now.Add(time.Millisecond)
+	}
+	if len(tr.since) != transientMax || tr.order.Len() != transientMax {
+		t.Fatalf("%d objects tracked (list %d), want %d", len(tr.since), tr.order.Len(), transientMax)
+	}
+	if tr.failing(2, "/new") {
+		t.Error("a new object in a full table must be tracked with its own window")
+	}
+	if len(tr.since) != transientMax || tr.order.Len() != transientMax {
+		t.Errorf("the table grew to %d (list %d)", len(tr.since), tr.order.Len())
+	}
+	if _, ok := spanOf(&tr, 2, "/new"); !ok {
+		t.Error("the new object is not tracked")
+	}
+	// A tracked object that keeps failing is moved to the front, so it is not
+	// the one that makes room next.
+	now = now.Add(time.Millisecond)
+	tr.failing(1, name(1))
+	tr.failing(2, "/newer")
+	if _, ok := spanOf(&tr, 1, name(1)); !ok {
+		t.Error("an object just seen failing was evicted")
+	}
+	if _, ok := spanOf(&tr, 1, name(2)); ok {
+		t.Error("the longest unseen object was kept")
+	}
+	tr.recovered(1, name(1))
+	if _, ok := spanOf(&tr, 1, name(1)); ok || len(tr.since) != transientMax-1 || tr.order.Len() != transientMax-1 {
+		t.Errorf("a recovery did not free its slot: len %d list %d", len(tr.since), tr.order.Len())
+	}
+	tr.recovered(1, name(1)) // a second recovery of the same object changes nothing
+	if len(tr.since) != transientMax-1 {
+		t.Errorf("recovering an untracked object changed the table: %d", len(tr.since))
+	}
+	for i := 0; i < transientMax; i++ {
+		tr.recovered(1, name(i))
+	}
+	tr.recovered(2, "/new")
+	tr.recovered(2, "/newer")
+	if tr.n.Load() != 0 || len(tr.since) != 0 || tr.order.Len() != 0 {
+		t.Errorf("after every recovery: count %d, len %d, list %d", tr.n.Load(), len(tr.since), tr.order.Len())
+	}
+}
+
+// The fairness defect: with the table full of other objects' runs, an object's
+// first failure is JUKEBOX, never an immediate IO, and costs no sweep.
+func TestTransientFullTableDoesNotAnswerIOToAFirstFailure(t *testing.T) {
+	var tr transients
+	for i := 0; i < 5*transientMax; i++ {
+		if tr.failing(1, "/x"+strconv.Itoa(i)) {
+			t.Fatalf("first failure of object %d answered IO", i)
 		}
 	}
 	if len(tr.since) != transientMax {
-		t.Fatalf("%d objects tracked, want %d", len(tr.since), transientMax)
-	}
-	if !tr.failing(2, "/new") {
-		t.Error("a new object in a full table must answer IO, not JUKEBOX")
-	}
-	if len(tr.since) != transientMax {
-		t.Errorf("the table grew to %d", len(tr.since))
-	}
-	if tr.failing(1, "/p"+string(rune('A'))+string(rune(0x100))) {
-		t.Error("a tracked object lost its window in a full table")
-	}
-	tr.recovered(1, "/p"+string(rune('A'))+string(rune(0x100)))
-	if tr.failing(2, "/new") {
-		t.Error("a slot was freed, so a new object is tracked again")
-	}
-	for i := 0; i < transientMax; i++ {
-		tr.recovered(1, "/p"+string(rune('A'+i%26))+string(rune(0x100+i)))
-	}
-	tr.recovered(2, "/new")
-	if tr.n.Load() != 0 || len(tr.since) != 0 {
-		t.Errorf("after every recovery: count %d, len %d", tr.n.Load(), len(tr.since))
+		t.Errorf("table holds %d", len(tr.since))
 	}
 }
 

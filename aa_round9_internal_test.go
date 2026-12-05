@@ -76,3 +76,47 @@ func TestDefiniteNonTransientAnswerClearsTheWindow(t *testing.T) {
 		t.Errorf("another procedure's NOENT ended the run: %v", got)
 	}
 }
+
+// spanOf reads one row of the table, for the tests.
+func spanOf(tr *transients, export uint64, path string) (transientSpan, bool) {
+	tr.mu.Lock()
+	defer tr.mu.Unlock()
+	el, ok := tr.since[keyOf(export, path)]
+	if !ok {
+		return transientSpan{}, false
+	}
+	return el.Value.(*transientEntry).transientSpan, true
+}
+
+// Round 9, item 7: the forget edge. A run silent for EXACTLY transientForget is
+// still the same run; one nanosecond more and it is forgotten.
+func TestTransientForgetEdgeIsExact(t *testing.T) {
+	var tr transients
+	now := time.Unix(9_300_000, 0)
+	withClock(t, &now)
+	start := now
+	tr.failing(1, "/f")
+	now = now.Add(transientForget)
+	tr.failing(1, "/f")
+	if sp, _ := spanOf(&tr, 1, "/f"); !sp.first.Equal(start) {
+		t.Errorf("a run silent for exactly the forget time was restarted: first=%v", sp.first)
+	}
+	last := now
+	now = now.Add(transientForget + time.Nanosecond)
+	tr.failing(1, "/f")
+	if sp, _ := spanOf(&tr, 1, "/f"); !sp.first.Equal(now) || sp.first.Equal(last) {
+		t.Errorf("a run silent for longer than the forget time was kept: first=%v", sp.first)
+	}
+	// The window edge: exactly the window is not expired, one nanosecond more is.
+	var w transients
+	now = time.Unix(9_400_000, 0)
+	w.failing(1, "/w")
+	now = now.Add(transientWindow)
+	if w.failing(1, "/w") {
+		t.Error("expired exactly at the window")
+	}
+	now = now.Add(time.Nanosecond)
+	if !w.failing(1, "/w") {
+		t.Error("did not expire one nanosecond past the window")
+	}
+}

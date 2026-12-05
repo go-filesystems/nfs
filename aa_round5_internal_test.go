@@ -111,9 +111,10 @@ func TestRediscoverOfALiveObjectInIONeverAnswersStale(t *testing.T) {
 	}
 }
 
-// With the table of failing objects full, a live handle answers I/O on the
-// first request, never STALE.
-func TestRediscoverWithAFullTableIsIONotStale(t *testing.T) {
+// With the table of failing objects full, a live handle gets its own window on
+// the first request (JUKEBOX), never STALE and not an I/O another object's
+// failures caused.
+func TestRediscoverWithAFullTableIsJukeboxNotStale(t *testing.T) {
 	fail := false
 	fs := flakyTreeFS{treeFS: treeFS{dirs: restartTree()}, fail: &fail}
 	b, e, id := twinOf(t, fs, "/a/f")
@@ -121,7 +122,7 @@ func TestRediscoverWithAFullTableIsIONotStale(t *testing.T) {
 		b.transient.failing(e.id, "/other"+string(rune(0x100+i)))
 	}
 	fail = true
-	if _, st := b.rediscoverSt(e, id); st != StatusIO {
-		t.Errorf("a live handle with a full table: %v, want I/O", st)
+	if _, st := b.rediscoverSt(e, id); st != StatusJukebox {
+		t.Errorf("a live handle with a full table: %v, want JUKEBOX", st)
 	}
 }
