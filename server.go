@@ -482,28 +482,27 @@ var substringStatus = []struct {
 	{"too many links", StatusMLink},
 }
 
-// errorText is the text of err without the name a client chose: a path error
-// or a link error carries that name in its text, so only the error inside it
-// is matched. A name such as "no such file" must not turn an I/O error into
-// NOENT.
+// errorText is the text of err without the words a driver or a client put
+// around it: a path error, a link error or a fmt.Errorf("...%q: %w") wrapper
+// carries a name a client chose in its own text, so only the innermost error of
+// the chain is read (the cause, which is the one thing the driver did not
+// compose from a client's name). A name such as "/not found" must not turn a
+// checksum failure into NOENT. An error that wraps nothing is read whole: that
+// is all the text a driver without sentinels offers, and it is the one place
+// this module still reads words (see substringStatus).
 func errorText(err error) string {
 	for {
 		var pe *fs.PathError
 		var le *os.LinkError
 		switch {
-		case errors.As(err, &pe):
-			if pe.Err == nil {
-				return ""
-			}
-			err = pe.Err
-		case errors.As(err, &le):
-			if le.Err == nil {
-				return ""
-			}
-			err = le.Err
-		default:
+		case errors.As(err, &pe) && pe.Err == nil, errors.As(err, &le) && le.Err == nil:
+			return ""
+		}
+		next := errors.Unwrap(err)
+		if next == nil {
 			return err.Error()
 		}
+		err = next
 	}
 }
 
