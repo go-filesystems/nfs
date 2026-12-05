@@ -3,6 +3,7 @@ package nfs
 import (
 	"container/list"
 	"crypto/sha256"
+	"encoding/binary"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,9 +33,18 @@ const transientForget = 10 * transientWindow
 //     dropped within transientForget, so a dropped object that returns is not
 //     given a fresh window: JUKEBOX ends with IO no later than transientWindow
 //     after the oldest first failure still running.
-//   - The price is fairness under overload only: with more than transientMax
-//     objects failing at once for longer than a window, a new failing object
-//     may be answered IO at its first failure.
+//   - The price is fairness, in two forms. With more than transientMax objects
+//     failing at once for longer than a window, a new failing object may be
+//     answered IO at its first failure. And a row that stops failing is NOT
+//     removed (only a definite answer to the same call, or eviction, removes
+//     it): it is kept until it is evicted, or forgotten at its next failure
+//     after transientForget, so a new object can be answered IO for up to
+//     transientForget (300 s) after an overload ends, and a failure in a
+//     directory that failed less than transientForget ago continues that run
+//     instead of starting a window.
+//   - A window is keyed by the OBJECT (the handle and the procedure), never by
+//     a name a client chose: a spray of names costs one row, so it cannot fill
+//     the table or push other callers' rows out (see [callWindowKey]).
 const transientMax = 1024
 
 // transientClock is the clock the window is read from; a test replaces it.
@@ -61,6 +71,18 @@ type transientSpan struct{ first, last time.Time }
 type transientEntry struct {
 	key transientKey
 	transientSpan
+	who uint64 // the child name last failing under this key; 0 = none (see whoOf)
+}
+
+// whoOf is a fixed-size stand-in for the name a call carries, so the row can
+// tell whether a definite answer is about the name that is failing. It is never
+// part of the key: names do not make rows. "" is 0 (no name).
+func whoOf(name string) uint64 {
+	if name == "" {
+		return 0
+	}
+	sum := sha256.Sum256([]byte(name))
+	return binary.BigEndian.Uint64(sum[:8]) | 1<<63
 }
 
 // transients remembers since when each object has been answering a transient
@@ -90,12 +112,19 @@ type transients struct {
 // [transientForget], so a failure long after an earlier one is not an old
 // failure that never cleared.
 func (t *transients) failing(export uint64, path string) (expired bool) {
+	return t.failingBy(export, path, 0)
+}
+
+// failingBy is failing with the child name (see [whoOf]) the call carried; the
+// row remembers the latest one, and the name is not part of the key.
+func (t *transients) failingBy(export uint64, path string, who uint64) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	k := keyOf(export, path)
 	if el, ok := t.since[k]; ok {
 		en := el.Value.(*transientEntry)
+		en.who = who
 		if now.Sub(en.last) > transientForget {
 			en.first = now // silent for long: a fresh run
 		}
@@ -119,7 +148,7 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 			first = t.overflowFirst
 		}
 	}
-	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}})
+	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who})
 	t.n.Store(int64(len(t.since)))
 	return now.Sub(first) > transientWindow
 }
@@ -142,12 +171,20 @@ func (t *transients) noteDropped(now time.Time, dropped *transientEntry) {
 // recovered forgets the object: it was read. It is on the path of every
 // successful read, so it takes no lock while nothing fails.
 func (t *transients) recovered(export uint64, path string) {
+	t.recoveredBy(export, path, 0)
+}
+
+// recoveredBy forgets the object when the definite answer is about what is
+// failing: who is 0 (no name), or the row has no name, or both name the same
+// child. A sibling's answer leaves a failing child's window running, so a hard
+// mount cannot be kept in JUKEBOX by alternating names.
+func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 	if t.n.Load() == 0 {
 		return
 	}
 	t.mu.Lock()
 	k := keyOf(export, path)
-	if el, ok := t.since[k]; ok {
+	if el, ok := t.since[k]; ok && (who == 0 || el.Value.(*transientEntry).who == 0 || el.Value.(*transientEntry).who == who) {
 		t.order.Remove(el)
 		delete(t.since, k)
 	}
@@ -165,7 +202,12 @@ func (t *transients) recovered(export uint64, path string) {
 // a failure that misses a full table inherits the age of the oldest run dropped
 // (see [transientMax]); only fairness is given up, under overload.
 func (t *transients) bound(export uint64, key string, st Status) Status {
-	if st == StatusJukebox && t.failing(export, key) {
+	return t.boundBy(export, key, 0, st)
+}
+
+// boundBy is bound for a call that names a child (see [whoOf]).
+func (t *transients) boundBy(export uint64, key string, who uint64, st Status) Status {
+	if st == StatusJukebox && t.failingBy(export, key, who) {
 		return StatusIO
 	}
 	return st
