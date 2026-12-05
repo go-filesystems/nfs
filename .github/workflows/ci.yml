@@ -325,7 +325,7 @@ jobs:
         run: go test -race -count=1 -timeout 15m ./...
       - name: Verdict table
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: chaos-strict-verdicts
           path: ${{ github.workspace }}/chaos-strict.tsv
