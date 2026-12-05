@@ -127,7 +127,10 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 			return rs
 		}
 		st := Status(binary.BigEndian.Uint32(c.Res.Bytes()[mark:]))
-		if st != StatusJukebox && (st != StatusOK || s.transientStat.idle()) {
+		// IO is not a verdict on the run: it may be the bound's own answer to
+		// it. JUKEBOX continues the run; any other status is a definite answer.
+		definite := st != StatusJukebox && st != StatusIO
+		if st == StatusIO || (definite && s.transientStat.idle()) {
 			return rs
 		}
 		fh, err := args.Opaque()
@@ -135,9 +138,10 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 			return rs
 		}
 		key := callWindowKey(c.Proc, fh, &args)
-		if st == StatusOK {
-			// Only the same procedure's OK ends the run: a GETATTR that
-			// answers OK on a handle whose READ fails must not reset it.
+		if definite {
+			// Only the same procedure's definite answer (OK, NOENT, ...)
+			// ends the run: a GETATTR that answers OK on a handle whose
+			// READ fails must not reset it.
 			s.transientStat.recovered(0, key)
 		} else if s.transientStat.bound(0, key, st) != st {
 			c.Res.PutUint32At(mark, uint32(StatusIO))
