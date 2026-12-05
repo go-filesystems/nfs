@@ -99,6 +99,27 @@
 // keeps its clients' handles working by giving each Server the same key with
 // [Server.SetHandleKey] ([NewHandleKey] draws one) and the same export paths.
 //
+// A handle also carries the identity of the object it names, and a handle whose
+// object is gone is answered NFS3ERR_STALE (RFC 1813 §2.5), whatever now sits at
+// the same path. A driver supplies the identity by implementing [Identifier].
+// Otherwise the Server mixes in a generation of its own per path and export,
+// replaced by a fresh one on every CREATE, REMOVE and RENAME-over it performs
+// (reads store nothing; the table is bounded per export, and at the bound that
+// export's handles all go stale, never another export's), together with the
+// birth time when the driver reports one (a Times failure is answered
+// NFS3ERR_JUKEBOX); the
+// inode counts only if the driver implements [InodeStability] and says it is
+// stable, which FAT32 and exFAT inodes (a first cluster) are not. A new Server
+// does not share the generation, so only drivers implementing [Identifier]
+// keep their handles across a rebuild; the others' clients look their files up
+// again (STALE); the export root has a fixed identity and survives.
+// A change made behind the Server's back, through another protocol or the host,
+// is seen only through the birth time or an [Identifier].
+//
+// Each name of a hard-linked file has its own handle: removing one name makes
+// that name's handle stale. [ExportIdentity] tells two exports of the same name
+// apart, and is required for cloned images exported under one name.
+//
 // # RPC-with-TLS and who the caller is
 //
 // [Server.SetTLS] answers the AUTH_TLS probe of RFC 9289 and upgrades the

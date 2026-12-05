@@ -7,12 +7,13 @@ import (
 	"testing"
 	"time"
 
+	filesystem "github.com/go-filesystems/interface"
 	"github.com/go-filesystems/nfs"
 )
 
 // keyedServer serves fs at "/" (plus, optionally, other exports first) under
 // key, and returns a client on it. A nil key keeps the server's own.
-func keyedServer(t *testing.T, key []byte, fs *memFS, extra ...string) *wire {
+func keyedServer(t *testing.T, key []byte, fs filesystem.Filesystem, extra ...string) *wire {
 	t.Helper()
 	addr := serve(t, func(s *nfs.Server) {
 		// Exports added BEFORE the key, and others before "/": neither the
@@ -45,7 +46,9 @@ func TestAHandleOutlivesItsServerUnderASharedKey(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fs := fixture()
+	// The driver knows the identity of its objects (see nfs.Identifier), which is
+	// what lets a second Server recognise the first one's handles.
+	fs := idMemFS{fixture()}
 
 	a := keyedServer(t, key, fs)
 	rootA := a.mount("/")
@@ -85,8 +88,60 @@ func TestAHandleOutlivesItsServerUnderASharedKey(t *testing.T) {
 	}
 }
 
+// TestABirthTimeAloneDoesNotCarryAHandleToAnotherServer: an inode and a birth
+// time are not a generation (a freed inode is reused, and the birth time has a
+// granule), so a driver with only those gets the server's own generation in
+// every object id, and a second Server answers STALE for a file it did not
+// itself look up. The root has a fixed identity, and keeps working.
+func TestABirthTimeAloneDoesNotCarryAHandleToAnotherServer(t *testing.T) {
+	key, _ := nfs.NewHandleKey()
+	fs := btimeCap{&capFS{memFS: fixture()}}
+	a := keyedServer(t, key, fs)
+	rootA := a.mount("/")
+	file, st := a.lookup(rootA, "hello.txt")
+	if st != nfs.StatusOK {
+		t.Fatalf("LOOKUP: %v", st)
+	}
+	b := keyedServer(t, key, fs)
+	if _, _, st := b.read(file, 0, 16); st != nfs.StatusStale {
+		t.Fatalf("READ through the first Server's handle = %v, want STALE", st)
+	}
+	if st := b.getattr(rootA); st != nfs.StatusOK {
+		t.Fatalf("GETATTR of the root through the first Server's handle = %v, want OK", st)
+	}
+}
+
+// TestAHandleFromAnotherServerIsStaleWithoutDriverIdentity: with a driver that
+// gives no identity, the object id is a generation the first Server kept for
+// itself, and a second Server cannot know it. Its answer is NFS3ERR_STALE (the
+// client looks the file up again), never a read through a handle it cannot
+// vouch for.
+func TestAHandleFromAnotherServerIsStaleWithoutDriverIdentity(t *testing.T) {
+	key, _ := nfs.NewHandleKey()
+	fs := fixture()
+	a := keyedServer(t, key, fs)
+	dir, _ := a.lookup(a.mount("/"), "dir")
+	file, st := a.lookup(dir, "nested.bin")
+	if st != nfs.StatusOK {
+		t.Fatalf("LOOKUP: %v", st)
+	}
+	b := keyedServer(t, key, fs)
+	if _, _, st := b.read(file, 0, 16); st != nfs.StatusStale {
+		t.Fatalf("READ through the first Server's handle = %v, want STALE", st)
+	}
+	// A fresh LOOKUP on B works, and its handle is good on B.
+	dirB, _ := b.lookup(b.mount("/"), "dir")
+	fileB, st := b.lookup(dirB, "nested.bin")
+	if st != nfs.StatusOK {
+		t.Fatalf("LOOKUP on B: %v", st)
+	}
+	if _, _, st := b.read(fileB, 0, 16); st != nfs.StatusOK {
+		t.Fatalf("READ through B's own handle = %v, want OK", st)
+	}
+}
+
 // TestAHandleForAPathThatIsGoneIsStale: the shared key must not resurrect a
-// deleted file, nor alias its handle onto anything else.
+// deleted file, nor resolve its handle to anything else.
 func TestAHandleForAPathThatIsGoneIsStale(t *testing.T) {
 	key, _ := nfs.NewHandleKey()
 	fs := fixture()
@@ -128,14 +183,21 @@ func TestSetHandleKeyRefusals(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- s.Serve(ln) }()
 	defer func() { s.Close(); <-done }()
-	// Serve marks the server started before it accepts; wait for that by
-	// connecting once.
-	if c, err := net.Dial("tcp", ln.Addr().String()); err == nil {
-		c.Close()
-	}
+	// Serve marks the server started when its goroutine runs, and a connection
+	// made after Listen can be accepted before that: the kernel completes the
+	// handshake on its own. So wait for the mark itself, by asking until the
+	// refusal comes (a key set before it is replaced by the next one).
 	key, _ := nfs.NewHandleKey()
-	if err := s.SetHandleKey(key); !errors.Is(err, nfs.ErrServing) {
-		t.Fatalf("SetHandleKey while serving = %v, want ErrServing", err)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		err := s.SetHandleKey(key)
+		if errors.Is(err, nfs.ErrServing) {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("SetHandleKey while serving = %v, want ErrServing", err)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

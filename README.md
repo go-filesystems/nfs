@@ -119,30 +119,95 @@ is documented rather than merely implemented. A handle is 60 bytes:
 ```
 [0:4)   magic + version   rejects a handle from another layout
 [4:12)  export id         which export this handle belongs to
-[12:20) epoch             random per server process
-[20:28) slot              dense index into this process's path table
-[28:60) HMAC-SHA256       over bytes [0:28) with a per-process random key
+[12:28) path id           keyed hash of (export id, path)
+[28:44) object id         the object itself: inode and generation
+[44:60) HMAC-SHA256       over bytes [0:44), truncated to 128 bits
 ```
 
-- **It discloses nothing.** No path — paths do not fit in 64 bytes and would
-  leak the tree's shape to anyone watching the wire — and no inode number
-  either: on FAT32 the "inode" is the first cluster, which is `0` for every
-  empty file. All a handle reveals is "the *N*th path this server was asked
-  about".
-- **It cannot be forged.** Without the MAC, the slot is a small integer a
-  client could walk to enumerate every path the server ever resolved,
-  including outside the export it mounted. With it, a handle the server did
-  not mint fails in constant time (`hmac.Equal`) and is answered
-  `NFS3ERR_BADHANDLE`.
-- **"Surviving the server" means being detectably stale.** A handle cannot
-  outlive this process's in-memory table, so one minted before a restart must
-  be *rejected*, never reinterpreted. The random epoch guarantees that: old
-  handles fail the epoch check and are answered `NFS3ERR_STALE`, which is
-  precisely the signal RFC 1813 designed — the client drops its cache and
-  walks down from the mount root again. That is a working mount across a
-  restart with zero risk of a stale handle resolving to the wrong file. A
-  persistent variant (stable key plus a table checkpoint) fits the same 60
-  bytes without a format change.
+- **It names an object.** The path id finds where the object is expected to
+  be; the object id is compared with whatever is there in every procedure, and
+  a handle whose object is gone — removed, replaced by a rename, recreated
+  under the same name, or on another filesystem — is answered
+  `NFS3ERR_STALE` (RFC 1813 §2.5, §2.6). An object that is only renamed keeps
+  its handle.
+- **It discloses nothing it should not.** No path — paths do not fit in 64
+  bytes and would leak the tree's shape to anyone watching the wire. The
+  object id is what every NFS server puts in a handle (an inode and a
+  generation), under a MAC.
+- **It cannot be forged.** A handle the server did not mint fails in constant
+  time (`hmac.Equal`) and is answered `NFS3ERR_BADHANDLE`. A handle of the
+  previous 60-byte layout, which carried no object id, is answered
+  `NFS3ERR_STALE` so that the client looks the name up again.
+- **Where the object id comes from.** A driver that implements
+  `nfs.Identifier` (`Identity(path) (ino, gen uint64, err error)`) supplies it,
+  as given. Its error tells two things apart: `errors.ErrUnsupported` means the
+  driver never gives one for this object, and the fallback below is used, the
+  same way every time; any other error is a failure of the moment, answered
+  `NFS3ERR_JUKEBOX` (never `NFS3ERR_STALE`, and never an id made up for the
+  occasion). The retry is bounded: an object that keeps failing for longer than
+  30 seconds (`transientWindow`) is answered `NFS3ERR_IO` instead, so a hard
+  mount does not wait for ever on one bad object; a successful read starts the
+  window anew, and so does a gap of more than the window with no failure seen.
+  At most 1024 objects are tracked at once; past that, a new failing object
+  is answered `NFS3ERR_IO` at once. A `Stat` error that does not say the object
+  is absent follows the same rule (`NFS3ERR_JUKEBOX`, then `NFS3ERR_IO`); only
+  "does not exist" is `NFS3ERR_NOENT`. A RENAME of an object whose identity
+  cannot be read is answered the same way, before the driver renames anything.
+  The same holds after a restart: a handle the server must find by
+  walking the export is answered `NFS3ERR_JUKEBOX` (not `NFS3ERR_STALE`) while
+  an entry cannot be read inside its window, and the walk is repeated at the
+  next call; a walk that read every entry and found nothing answers
+  `NFS3ERR_STALE`. Only `NFS3ERR_OK` and `NFS3ERR_NOENT` count as an entry
+  read: a walk that found nothing but met anything else (an entry or a
+  directory listing answering I/O, `NFS3ERR_ACCES`, or an unknown error)
+  answers `NFS3ERR_IO`, never `NFS3ERR_STALE` (the object may be that entry,
+  and STALE makes the client drop a live handle); either way the next walk
+  waits for the rate-limit interval, and a call inside it gets the same
+  answer. Descriptor exhaustion (`EMFILE`, `ENFILE`) is `NFS3ERR_JUKEBOX`,
+  not a link count. Residual limitation: an entry or directory that stays
+  unreadable for ever means a handle whose object is gone never reaches
+  `NFS3ERR_STALE` and keeps answering `NFS3ERR_IO`. Another limitation: a backing
+  filesystem on the network that relays `EPERM` or `EINVAL` for a failure of
+  the moment is read as "this object has no identity" and its objects take the
+  fallback id below, so an object could change id when the failure clears. A
+  CREATE, MKDIR or SYMLINK whose new object cannot be identified at that moment
+  answers OK with no handle and no attributes, so the client does a LOOKUP.
+  Otherwise the object id is a generation the server keeps itself
+  per path, per export (a base value derived from the path, replaced by a
+  fresh, never reused value on every CREATE, MKDIR, SYMLINK, LINK, REMOVE,
+  RMDIR and RENAME-over the server performs; a RENAME moves it with the object,
+  at a cost bounded by the renamed subtree), with the birth time of
+  `filesystem.TimesReader` mixed in when the driver reports one. The inode is
+  part of the id only when the driver declares it stable by implementing
+  `nfs.InodeStability`: a FAT32 or exFAT inode is the first cluster, which
+  changes when an empty file gets its first data, so those drivers are treated
+  as unstable. Only mutations store anything: reading never inserts. The table
+  is bounded per export (2¹⁸ entries); at the bound that export's generation
+  epoch advances, so every handle of that export goes stale (fails closed) and
+  no other export is touched. A `Times` failure (retried once) is answered
+  `NFS3ERR_JUKEBOX`, never with an id computed without the birth time.
+- **What the server cannot see.** Without an `Identifier`, a change made
+  behind the server's back, through another protocol or on the host, is seen
+  only through the birth time, when the driver has one. A driver that can
+  implement `Identifier` should. Only drivers that implement `Identifier` keep
+  their handles across a server restart (the local-directory driver osfs does,
+  from the release that adds it). Every other driver fails closed: its handles
+  go stale (the new `Server` has another generation), except the export root,
+  whose identity is fixed.
+- **Hard links.** Each name of a hard-linked file has its own handle. Removing
+  one name makes that name's handle stale; the other names keep theirs.
+- **Concurrency.** RENAME runs exclusively and every other procedure shares a
+  lock with it, so a WRITE queued behind a RENAME of its own object is resolved
+  after the rename and is not answered stale.
+- **Recreating a share.** `nfs.ExportIdentity(id)` mixes an identity of the
+  share into the export id. A program that deletes a share and creates another
+  under the same name gives each its own identity, and the first one's handles
+  are refused. It is required when the same image is cloned and exported under
+  one name by two servers, for nothing else tells the two apart.
+- **"Surviving the server" means being detectably stale.** One minted under
+  another key is `NFS3ERR_BADHANDLE`; with a shared key
+  (`Server.SetHandleKey`) and a driver that reports identity, handles keep
+  working across a restart.
 - **The handle table is bounded, with LRU eviction.** It holds at most 2²⁰
   paths; past that the least recently used entry is dropped, so a client
   walking a huge tree cannot make the server refuse every new path for ever.

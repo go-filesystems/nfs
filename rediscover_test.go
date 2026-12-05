@@ -16,6 +16,8 @@ type treeFS struct {
 	nopFS
 	dirs   map[string][]string
 	broken map[string]bool
+	// unstatable names entries whose Stat fails.
+	unstatable map[string]bool
 }
 
 func (f treeFS) ListDir(p string) ([]filesystem.DirEntry, error) {
@@ -30,6 +32,9 @@ func (f treeFS) ListDir(p string) ([]filesystem.DirEntry, error) {
 }
 
 func (f treeFS) Stat(p string) (filesystem.Stat, error) {
+	if f.unstatable[p] {
+		return nil, errors.New("medium error")
+	}
 	if _, ok := f.dirs[p]; ok {
 		return filesystem.NewStat(sIFDIR|0o755, 0, 2), nil
 	}
@@ -38,34 +43,59 @@ func (f treeFS) Stat(p string) (filesystem.Stat, error) {
 
 // twinOf returns a fresh server on the same key exporting the same fs at "/",
 // and the handle the first server would mint for path.
-func twinOf(t *testing.T, fs filesystem.Filesystem, path string) (*Server, *export, pathID) {
+func twinOf(t *testing.T, fs filesystem.Filesystem, path string) (*Server, *export, handleID) {
 	t.Helper()
 	key, _ := NewHandleKey()
 	a, _ := New()
 	a.Export("/", fs)
 	a.SetHandleKey(key)
-	h := a.handles.Handle(a.byPath["/"].id, path)
+	obj, st := a.attrFor(a.byPath["/"], path)
+	if st != StatusOK {
+		t.Fatalf("attrFor(%q) = %v", path, st)
+	}
+	h := a.handles.Handle(a.byPath["/"].id, path, obj.obj)
 	b, _ := New()
 	b.Export("/", fs)
 	b.SetHandleKey(key)
-	return b, b.byPath["/"], handleID(h)
+	return b, b.byPath["/"], idOf(h)
+}
+
+// Identity makes treeFS an [Identifier]: an object keeps one identity in every
+// Server holding the handle key, which is what lets a second Server honour the
+// first one's handles.
+func (f treeFS) Identity(p string) (uint64, uint64, error) {
+	var n uint64 = 1
+	for _, c := range []byte(p) {
+		n = n*131 + uint64(c)
+	}
+	return n, 1, nil
 }
 
 func TestRediscoverBranches(t *testing.T) {
 	tree := treeFS{
 		dirs: map[string][]string{
-			"/":       {"a", "bad", "slash/name", "."},
+			"/":       {"a", "bad", "slash/name", ".", "unreadable"},
 			"/a":      {"deep"},
 			"/a/deep": {"leaf"},
 			"/bad":    {"never"},
 		},
-		broken: map[string]bool{"/bad": true},
+		broken:     map[string]bool{"/bad": true},
+		unstatable: map[string]bool{"/unreadable": true},
 	}
 
 	t.Run("finds a nested path past a broken directory and a bad name", func(t *testing.T) {
 		b, e, id := twinOf(t, tree, "/a/deep/leaf")
 		if p, ok := b.rediscover(e, id); !ok || p != "/a/deep/leaf" {
 			t.Fatalf("rediscover = (%q, %v)", p, ok)
+		}
+	})
+	t.Run("a path that cannot be read leaves no row", func(t *testing.T) {
+		b, e, id := twinOf(t, tree, "/a/deep/leaf")
+		if _, ok := b.rediscover(e, id); !ok {
+			t.Fatal("rediscover found nothing")
+		}
+		if rows := b.handles.byPath[handleKey{e.id, "/unreadable"}]; len(rows) != 0 {
+			t.Fatalf("the unreadable path has %d rows", len(rows))
 		}
 	})
 	t.Run("the root", func(t *testing.T) {
@@ -76,13 +106,18 @@ func TestRediscoverBranches(t *testing.T) {
 	})
 	t.Run("already learned while waiting", func(t *testing.T) {
 		b, e, id := twinOf(t, tree, "/a")
-		b.handles.learn(e.id, "/a")
+		oa, _ := b.attrFor(e, "/a")
+		b.handles.learn(e.id, "/a", oa.obj)
 		e.lastWalk = e.lastWalk.AddDate(100, 0, 0) // a walk would be refused
 		if p, ok := b.rediscover(e, id); !ok || p != "/a" {
 			t.Fatalf("rediscover = (%q, %v)", p, ok)
 		}
 	})
 	t.Run("walk interval", func(t *testing.T) {
+		// A tree with nothing unreadable: a walk that read every entry is counted
+		// against the interval (an unreadable entry would make the next miss walk
+		// again, which is tested apart).
+		tree := treeFS{dirs: map[string][]string{"/": {"a"}, "/a": {}}}
 		b, e, id := twinOf(t, tree, "/missing")
 		if _, ok := b.rediscover(e, id); ok {
 			t.Fatal("found a path that does not exist")
@@ -115,7 +150,7 @@ func TestRediscoverBranches(t *testing.T) {
 
 func TestExportIDCollisionIsRefused(t *testing.T) {
 	s, _ := New()
-	s.byID[s.handles.exportID("/x")] = &export{}
+	s.byID[s.handles.exportID("/x", nil)] = &export{}
 	if err := s.Export("/x", nopFS{}); !errors.Is(err, ErrExportExists) {
 		t.Fatalf("Export over a colliding id = %v, want ErrExportExists", err)
 	}

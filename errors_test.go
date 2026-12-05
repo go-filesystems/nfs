@@ -257,7 +257,8 @@ func TestMutationsOnANonDirectoryParent(t *testing.T) {
 }
 
 // TestOperationsOnAMissingParent covers the branch where the directory handle
-// resolves but the path behind it has since disappeared.
+// resolves but the object behind it has since gone: NFS3ERR_STALE (RFC 1813
+// §2.6), not NOENT, which is a statement about a name.
 func TestOperationsOnAMissingParent(t *testing.T) {
 	m := fixture()
 	addr := serve(t, func(s *nfs.Server) { s.Export("/", m, nfs.ReadWrite()) })
@@ -273,27 +274,27 @@ func TestOperationsOnAMissingParent(t *testing.T) {
 		args func(*xdr.Encoder)
 		want nfs.Status
 	}{
-		{"GETATTR", 1, func(e *xdr.Encoder) { e.Opaque(dirFH) }, nfs.StatusNoEnt},
-		{"SETATTR", 2, func(e *xdr.Encoder) { e.Opaque(dirFH); sattrNone(e); e.Bool(false) }, nfs.StatusNoEnt},
-		{"ACCESS", 4, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint32(0x3f) }, nfs.StatusNoEnt},
-		{"READ", 6, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint64(0); e.Uint32(1) }, nfs.StatusNoEnt},
+		{"GETATTR", 1, func(e *xdr.Encoder) { e.Opaque(dirFH) }, nfs.StatusStale},
+		{"SETATTR", 2, func(e *xdr.Encoder) { e.Opaque(dirFH); sattrNone(e); e.Bool(false) }, nfs.StatusStale},
+		{"ACCESS", 4, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint32(0x3f) }, nfs.StatusStale},
+		{"READ", 6, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint64(0); e.Uint32(1) }, nfs.StatusStale},
 		{"WRITE", 7, func(e *xdr.Encoder) {
 			e.Opaque(dirFH)
 			e.Uint64(0)
 			e.Uint32(1)
 			e.Uint32(2)
 			e.Opaque([]byte("x"))
-		}, nfs.StatusNoEnt},
-		{"CREATE", 8, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("z"); e.Uint32(0); sattrNone(e) }, nfs.StatusNoEnt},
-		{"MKNOD", 11, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("z") }, nfs.StatusNotSupp},
+		}, nfs.StatusStale},
+		{"CREATE", 8, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("z"); e.Uint32(0); sattrNone(e) }, nfs.StatusStale},
+		{"MKNOD", 11, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("z") }, nfs.StatusStale},
 		{"READDIR", 16, func(e *xdr.Encoder) {
 			e.Opaque(dirFH)
 			e.Uint64(0)
 			e.Fixed(make([]byte, 8))
 			e.Uint32(4096)
-		}, nfs.StatusNoEnt},
-		{"COMMIT", 21, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint64(0); e.Uint32(0) }, nfs.StatusNoEnt},
-		{"LOOKUP", 3, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("nested.bin") }, nfs.StatusNoEnt},
+		}, nfs.StatusStale},
+		{"COMMIT", 21, func(e *xdr.Encoder) { e.Opaque(dirFH); e.Uint64(0); e.Uint32(0) }, nfs.StatusStale},
+		{"LOOKUP", 3, func(e *xdr.Encoder) { e.Opaque(dirFH); e.String("nested.bin") }, nfs.StatusStale},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if st, _ := w.nfsCall(tc.proc, tc.args); st != tc.want {

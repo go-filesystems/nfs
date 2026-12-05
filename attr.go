@@ -24,6 +24,9 @@ type fattr struct {
 	// The nanoseconds of each, nfstime3's second field. Zero where the
 	// filesystem keeps whole seconds.
 	atimeNs, mtimeNs, ctimeNs uint32
+	// obj is the identity of the object the attributes describe; it is not on
+	// the wire but in the file handle (see identity.go).
+	obj objID
 }
 
 // ftypeOf maps the POSIX type bits of a driver's mode to an ftype3.
@@ -59,10 +62,28 @@ const blockSize = 512
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) attrFor(e *export, path string) (fattr, Status) {
+	return s.attrForWith(e, path, statusFor)
+}
+
+// attrLive is attrFor for a decision about whether an object is THERE (a
+// handle's object, a walk's entry): NOENT only from the error's identity, never
+// from its words. See [liveStatus].
+//
+// The caller must hold [Server.fsmu].
+func (s *Server) attrLive(e *export, path string) (fattr, Status) {
+	return s.attrForWith(e, path, liveStatus)
+}
+
+func (s *Server) attrForWith(e *export, path string, classify func(error, Status) Status) (fattr, Status) {
 	st, err := e.fs.Stat(path)
 	if err != nil {
-		return fattr{}, statusFor(err, StatusNoEnt)
+		// Only an error that says the object is not there is NOENT (which a
+		// handle turns into STALE, "gone"). An error nothing classifies says
+		// nothing about the object: JUKEBOX, then IO past the window.
+		// Its own table: the identity read of the same path keeps its window.
+		return fattr{}, s.transientStat.bound(e.id, path, classify(err, StatusJukebox))
 	}
+	s.transientStat.recovered(e.id, path)
 	if st == nil {
 		// A driver returning (nil, nil) is a bug, but it is *this* process
 		// that would take the nil dereference, in a per-connection goroutine
@@ -123,17 +144,37 @@ func (s *Server) attrFromStat(e *export, path string, st filesystem.Stat) (fattr
 	// Timestamps. A driver with filesystem.TimesReader gives its own; a Stat
 	// with the older TimeStat probe gives one mtime; otherwise every file
 	// carries the server's start time, which is visibly wrong in `ls -l`.
-	tr, hasTimes := e.fs.(filesystem.TimesReader)
-	if hasTimes {
-		if ft, err := tr.Times(path); err == nil {
-			a.setTimes(ft, s.start)
-			return a, StatusOK
+	var ft filesystem.FileTimes
+	haveFT := false
+	if tr, hasTimes := e.fs.(filesystem.TimesReader); hasTimes {
+		t, err := tr.Times(path)
+		if err != nil {
+			t, err = tr.Times(path) // once more: a transient failure is not an answer
+		}
+		if err != nil {
+			// The birth time is part of the object id. An id computed without
+			// it would differ from the one a handle carries and turn a live
+			// object STALE, or worse, differ between two reads of one object.
+			// The client retries a JUKEBOX; it never sees a different id.
+			return fattr{}, s.transientStat.bound(e.id, timesKey(path), liveStatus(err, StatusJukebox))
+		}
+		s.transientStat.recovered(e.id, timesKey(path))
+		ft, haveFT = t, true
+		a.setTimes(ft, s.start)
+	}
+	if !haveFT {
+		if t, ok := st.(TimeStat); ok {
+			m := uint32(t.ModTime())
+			a.atime, a.mtime, a.ctime = m, m, m
 		}
 	}
-	if t, ok := st.(TimeStat); ok {
-		m := uint32(t.ModTime())
-		a.atime, a.mtime, a.ctime = m, m, m
+	// The identity of the object, from the Stat and Times just read: it is what
+	// a handle carries and what attrOf compares.
+	obj, ost := s.objectOf(e, path, st.Inode(), ft, haveFT)
+	if ost != StatusOK {
+		return fattr{}, ost
 	}
+	a.obj = obj
 	return a, StatusOK
 }
 
