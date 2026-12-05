@@ -23,10 +23,18 @@ const transientWindow = 30 * time.Second
 const transientForget = 10 * transientWindow
 
 // transientMax bounds how many objects are tracked at once. Past it the object
-// that has gone longest without failing is dropped to make room: a new failing
-// object is always tracked, so one object's first failure is never answered
-// IO because other objects fill the table. The cost is bounded memory and O(1)
-// work per failure, with no sweep.
+// that has gone longest without failing is dropped to make room, in O(1) with no
+// sweep, and the age of the oldest run dropped is kept (see transients). What
+// that guarantees, exactly:
+//   - While the table is not full, every object gets its own window from its
+//     first failure, and IO once that window has passed.
+//   - While it is full, a failure that misses the table joins the oldest run
+//     dropped within transientForget, so a dropped object that returns is not
+//     given a fresh window: JUKEBOX ends with IO no later than transientWindow
+//     after the oldest first failure still running.
+//   - The price is fairness under overload only: with more than transientMax
+//     objects failing at once for longer than a window, a new failing object
+//     may be answered IO at its first failure.
 const transientMax = 1024
 
 // transientClock is the clock the window is read from; a test replaces it.
@@ -58,11 +66,21 @@ type transientEntry struct {
 // transients remembers since when each object has been answering a transient
 // error. order lists the rows from the most recently seen failing (front) to
 // the least (back), which is the row dropped when the table is full.
+//
+// overflowFirst and overflowAt are the overflow watermark: the oldest first
+// failure among the still-running runs the table has had to drop, and when the
+// last one was dropped. A table cannot remember more than transientMax objects,
+// but it can remember how old the oldest dropped run was, and an object that
+// comes back after being dropped (or any new object while the table is
+// overflowing) inherits that age, so the run it was in goes on instead of
+// starting afresh.
 type transients struct {
-	mu    sync.Mutex
-	since map[transientKey]*list.Element // of *transientEntry
-	order list.List
-	n     atomic.Int64 // len(since), readable without mu
+	mu            sync.Mutex
+	since         map[transientKey]*list.Element // of *transientEntry
+	order         list.List
+	n             atomic.Int64 // len(since), readable without mu
+	overflowFirst time.Time
+	overflowAt    time.Time
 }
 
 // failing notes one more transient failure of the object and reports whether it
@@ -88,14 +106,37 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 	if t.since == nil {
 		t.since = make(map[transientKey]*list.Element)
 	}
+	first := now
 	if len(t.since) >= transientMax {
 		old := t.order.Back()
-		delete(t.since, old.Value.(*transientEntry).key)
+		dropped := old.Value.(*transientEntry)
+		delete(t.since, dropped.key)
 		t.order.Remove(old)
+		t.noteDropped(now, dropped)
+		// The table is full: this object comes in on a table that is
+		// overflowing, so it joins the oldest run dropped, if one is still on.
+		if now.Sub(t.overflowAt) <= transientForget {
+			first = t.overflowFirst
+		}
 	}
-	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{now, now}})
+	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}})
 	t.n.Store(int64(len(t.since)))
-	return false
+	return now.Sub(first) > transientWindow
+}
+
+// noteDropped keeps the age of a run the table had to drop while it was still
+// running (seen within transientForget). A run silent for longer was over, and
+// leaves nothing behind. The watermark only ever keeps the OLDEST first
+// failure, because that is the one that bounds every dropped run; it is
+// forgotten after transientForget without a drop.
+func (t *transients) noteDropped(now time.Time, dropped *transientEntry) {
+	if now.Sub(dropped.last) > transientForget {
+		return
+	}
+	if now.Sub(t.overflowAt) > transientForget || dropped.first.Before(t.overflowFirst) {
+		t.overflowFirst = dropped.first
+	}
+	t.overflowAt = now
 }
 
 // recovered forgets the object: it was read. It is on the path of every
@@ -120,7 +161,9 @@ func (t *transients) recovered(export uint64, path string) {
 // a status other than JUKEBOX is returned as it is, a JUKEBOX is returned as it
 // is until the object has failed for longer than [transientWindow], and as
 // NFS3ERR_IO from then on. A hard mount retries a JUKEBOX for ever; nothing may
-// answer one that has no end.
+// answer one that has no end. The bound holds with the table full too, because
+// a failure that misses a full table inherits the age of the oldest run dropped
+// (see [transientMax]); only fairness is given up, under overload.
 func (t *transients) bound(export uint64, key string, st Status) Status {
 	if st == StatusJukebox && t.failing(export, key) {
 		return StatusIO
