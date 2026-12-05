@@ -129,6 +129,13 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		st := Status(binary.BigEndian.Uint32(c.Res.Bytes()[mark:]))
 		// IO is not a verdict on the run: it may be the bound's own answer to
 		// it. JUKEBOX continues the run; any other status is a definite answer.
+		// An answer about the CALLER (the export gate's ACCES, a read-only
+		// export's ROFS, PERM) says nothing about the object and is not shared by
+		// the other callers of the same handle: it must not clear the window an
+		// accepted caller is counting down, so it is left alone.
+		if callerRefusal(st) {
+			return rs
+		}
 		definite := st != StatusJukebox && st != StatusIO
 		if st == StatusIO || (definite && s.transientStat.idle()) {
 			return rs
@@ -148,6 +155,11 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		}
 		return rs
 	}
+}
+
+// callerRefusal reports a status that answers for the caller, not the object.
+func callerRefusal(st Status) bool {
+	return st == StatusAccess || st == StatusROFS || st == StatusPerm
 }
 
 // callWindowKey is the window of one call: the procedure, the handle it began

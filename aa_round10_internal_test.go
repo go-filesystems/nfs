@@ -139,3 +139,30 @@ func TestRediscoverRateLimitHoldsOnAFullTable(t *testing.T) {
 		t.Errorf("past the interval: %d walks, want 1", walks-before)
 	}
 }
+
+// Round 10, item 3: an answer about the caller is not an answer about the
+// object. A caller the export refuses (ACCES), a read-only export (ROFS) or
+// PERM, calling on the handle another caller is retrying, must not clear that
+// caller's window: it still reaches IO once the window has passed.
+func TestCallerRefusalDoesNotClearAnotherCallersWindow(t *testing.T) {
+	for _, refusal := range []Status{StatusAccess, StatusROFS, StatusPerm} {
+		s, err := New()
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := time.Unix(10_000_000, 0)
+		withClock(t, &now)
+		fh := []byte("fh")
+		if got := replyProc(s, procRead, fh, "", StatusJukebox); got != StatusJukebox {
+			t.Fatalf("%v: first retry %v, want JUKEBOX", refusal, got)
+		}
+		now = now.Add(20 * time.Second)
+		if got := replyProc(s, procRead, fh, "", refusal); got != refusal {
+			t.Fatalf("%v: the refused caller got %v", refusal, got)
+		}
+		now = now.Add(11 * time.Second) // 31 s since the accepted caller's first JUKEBOX
+		if got := replyProc(s, procRead, fh, "", StatusJukebox); got != StatusIO {
+			t.Errorf("%v: the accepted caller got %v, want IO: a refused caller cleared its window", refusal, got)
+		}
+	}
+}
