@@ -490,16 +490,19 @@ var substringStatus = []struct {
 // checksum failure into NOENT. An error that wraps nothing is read whole: that
 // is all the text a driver without sentinels offers, and it is the one place
 // this module still reads words (see substringStatus).
+//
+// The walk is bounded by errorDepth: a driver error whose Unwrap returns itself
+// must not hold a request goroutine for ever.
 func errorText(err error) string {
-	for {
-		var pe *fs.PathError
-		var le *os.LinkError
-		if errors.As(err, &pe) {
+	for range errorDepth {
+		// One layer at a time: errors.As would walk the whole chain, and a
+		// chain that loops is the case this function must survive.
+		if pe, ok := err.(*fs.PathError); ok {
 			if pe.Err == nil {
 				return ""
 			}
 		}
-		if errors.As(err, &le) {
+		if le, ok := err.(*os.LinkError); ok {
 			if le.Err == nil {
 				return ""
 			}
@@ -510,7 +513,11 @@ func errorText(err error) string {
 		}
 		err = next
 	}
+	return err.Error()
 }
+
+// errorDepth is how many wrappers errorText looks through.
+const errorDepth = 64
 
 // statusFor maps a driver error to an nfsstat3, using fallback when nothing
 // matches.
