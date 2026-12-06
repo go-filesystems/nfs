@@ -469,17 +469,32 @@ func (s *Server) createReply(c *rpc.Call, e *export, dir, full string, before fa
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) mutablePrologue(c *rpc.Call, e *export, dir string, dirObj objID) (before fattr, st Status) {
-	before, st = s.attrOfC(c, e, dir, dirObj)
-	if st != StatusOK {
-		return fattr{}, st
+	before, st, allowed := s.mutableCheck(e, c, dir, dirObj)
+	if allowed {
+		c.Reached = true
 	}
-	if !s.mayWrite(c, e) {
-		return before, StatusROFS
+	return before, st
+}
+
+// mutableCheck is mutablePrologue without marking the call: allowed reports
+// that the caller may write the export. A procedure that holds a second
+// handle marks the call itself, once every handle is resolved, so that an
+// answer about the other handle never counts as one about the keyed object.
+//
+// The caller must hold [Server.fsmu].
+func (s *Server) mutableCheck(e *export, c *rpc.Call, dir string, dirObj objID) (before fattr, st Status, allowed bool) {
+	before, st = s.attrOf(e, dir, dirObj)
+	allowed = s.mayWrite(c, e)
+	if st != StatusOK {
+		return fattr{}, st, allowed
+	}
+	if !allowed {
+		return before, StatusROFS, false
 	}
 	if before.ftype != ftypeDir {
-		return before, StatusNotDir
+		return before, StatusNotDir, true
 	}
-	return before, StatusOK
+	return before, StatusOK, true
 }
 
 // CREATE (RFC 1813 §3.8).
@@ -742,14 +757,20 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	fromBefore, st := s.mutablePrologue(c, fromE, fromDir, fromObj)
+	fromBefore, st, allowed := s.mutableCheck(fromE, c, fromDir, fromObj)
 	if st != StatusOK {
+		c.Reached = allowed
 		return renameFail(st, fromBefore, fattr{}, StatusOK, StatusNoEnt)
 	}
 	toBefore, toBeforeSt := s.attrOf(toE, toDir, toObj)
 	if toBeforeSt == StatusStale {
+		// An answer about the to-directory is not about the keyed object: the
+		// call stays unmarked.
 		return renameFail(StatusStale, fromBefore, fattr{}, StatusOK, StatusNoEnt)
 	}
+	// Both handles are resolved and the permission held: from here on an
+	// answer is about the object.
+	c.Reached = true
 	// Whether the moved object is a directory decides how its handles follow it.
 	moved, movedSt := s.attrFor(fromE, fromFull)
 	if movedSt != StatusOK {
@@ -801,8 +822,8 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	obj, objSt := s.attrOfC(c, e, path, srcObj)
-	before, st := s.mutablePrologue(c, linkE, linkDir, linkDirObj)
+	obj, objSt := s.attrOf(e, path, srcObj)
+	before, st, allowed := s.mutableCheck(linkE, c, linkDir, linkDirObj)
 	linkFailure := func(st Status) rpc.Status {
 		c.Res.Uint32(uint32(st))
 		encodePostOp(c.Res, obj, objSt)
@@ -810,14 +831,19 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	if st != StatusOK {
+		// The link directory is the keyed object (see callWindowKey).
+		c.Reached = allowed
 		return linkFailure(st)
 	}
+	// The source handle and a cross-export link are about the caller's other
+	// handle, not the keyed one: those answers leave the call unmarked.
 	if objSt != StatusOK {
 		return linkFailure(objSt)
 	}
 	if e != linkE {
 		return linkFailure(StatusXDev)
 	}
+	c.Reached = true
 	hl, ok := e.fs.(filesystem.HardLinker)
 	if !ok {
 		return linkFailure(StatusNotSupp)

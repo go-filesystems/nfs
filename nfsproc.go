@@ -190,6 +190,15 @@ func callerRefusal(st Status) bool {
 func callWindowKey(proc uint32, fh []byte, args *xdr.Decoder) (key string, who uint64) {
 	key = fhWindowKey(fh) + "\x00proc:" + strconv.FormatUint(uint64(proc), 10)
 	switch proc {
+	case procLink:
+		// The keyed handle is the source; the call is about the link directory
+		// and the name, so both are who (the whole directory handle, not a
+		// prefix that every handle of an export shares).
+		if dir, err := args.Opaque(); err == nil {
+			if name, err := args.Opaque(); err == nil {
+				who = whoOf(string(dir) + "\x00" + string(name))
+			}
+		}
 	case procLookup, procCreate, procMkdir, procSymlink, procMknod, procRemove, procRmdir, procRename:
 		if name, err := args.Opaque(); err == nil {
 			who = whoOf(string(name))
