@@ -98,7 +98,7 @@ func TestReadOnlyWalkStalesNoHandle(t *testing.T) {
 	for i := range objs {
 		p := "/open/" + strconv.Itoa(i)
 		if i%2 == 0 {
-			s.handles.gens.forget(ea.id, p) // a path the server wrote
+			s.handles.gens.forget(ea.id, ea.tok, p) // a path the server wrote
 		}
 		a, st := s.attrFor(ea, p)
 		if st != StatusOK {
@@ -116,7 +116,8 @@ func TestReadOnlyWalkStalesNoHandle(t *testing.T) {
 			t.Fatalf("handle %d went %v after a read-only walk of another export", i, st)
 		}
 	}
-	if len(s.handles.gens.ex) != 1 || len(s.handles.gens.ex[ea.id].m) != n/2 {
+	// Binding gives each export its table; the walk stores nothing in either.
+	if len(s.handles.gens.ex[eb.id].m) != 0 || len(s.handles.gens.ex[ea.id].m) != n/2 {
 		t.Fatal("the walk left entries in the generation table")
 	}
 }
@@ -191,7 +192,7 @@ func TestMutationFloodStalesOnlyItsExport(t *testing.T) {
 	a, _ := s.attrFor(ea, "/keep")
 	own, _ := s.attrFor(eb, "/mine")
 	for i := range 500 {
-		s.handles.gens.forget(eb.id, "/f"+strconv.Itoa(i))
+		s.handles.gens.forget(eb.id, eb.tok, "/f"+strconv.Itoa(i))
 	}
 	if _, st := s.attrOf(ea, "/keep", a.obj); st != StatusOK {
 		t.Fatalf("another export's handle = %v", st)

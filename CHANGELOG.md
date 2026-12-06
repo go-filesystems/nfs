@@ -1,0 +1,39 @@
+# Changelog
+
+## v0.19.0
+
+- Added `HandleState`, `NewHandleState` and `Server.SetHandleState`: successive
+  Servers of a process share the key, the salt, the sequence counter and the
+  per-path generations of every export, so a handle below an export root
+  survives the replacement of a Server, with the history of every change the
+  old one made. An export id published over a different filesystem value than
+  the state last saw for it answers STALE below its root.
+- The state is safe across a RENAME on any driver: a renamed object keeps its
+  handle on the Server that renamed it and answers STALE (never another
+  object) on the next one; the state also carries the filesystem lock, so two
+  Servers never interleave a filesystem operation and its table update.
+  Each export binding carries a token. A Server whose binding is no longer
+  current, because another Server published the export id over a different
+  filesystem value (even one that never serves) or because `HandleState.Prune`
+  dropped the export, answers `STALE` to every handle it decodes, the export
+  root included, and records nothing: its clients look everything up again
+  (and fail until it is replaced). It never falls back to a fixed generation.
+  `HandleState.Prune` releases the entries of exports the given Server does
+  not publish; a live Server of another export set is then STALE too.
+- A RENAME on a driver whose `Identifier` answers `ErrUnsupported` now keeps
+  the moved object's handle valid on the Server that renamed it.
+- Documentation: the `SetHandleKey` comment and the package documentation
+  agreed neither with each other nor with the code; they now say that the key
+  alone keeps the export roots and the handles of `Identifier` drivers.
+
+### Known regression, v0.17.0 to v0.18.2
+
+Since v0.17.0 (nfs#59, which gave each Server a random generation salt), a
+Server given the same key with `SetHandleKey` honours only the handles of the
+export roots and of drivers implementing `Identifier`; every other handle
+answers `NFS3ERR_STALE` on the next Server, although the documentation promised
+more. It fails closed (STALE, the client looks the name up again): a cost in
+availability, not in confidentiality or integrity, and no advisory is
+warranted. Programs that replace their Server in one process (go-fileshare on
+an administration change) fix it with `SetHandleState`; a process restart still
+keeps only the roots and the `Identifier` drivers.

@@ -40,7 +40,10 @@ var (
 
 // export is one exported filesystem.
 type export struct {
-	id   uint64
+	id uint64
+	// tok is the binding of the export in the generation table (see
+	// [genTable.bind]); a Server whose binding was replaced is cut off.
+	tok  uint64
 	path string
 	fs   filesystem.Filesystem
 	// open is the driver's random-access capability, or nil when it has none.
@@ -275,6 +278,7 @@ func (s *Server) Export(path string, fsys filesystem.Filesystem, opts ...ExportO
 		// that happens, and refused if it ever does.
 		return ErrExportExists
 	}
+	e.tok = s.handles.gens.bind(e.id, e.fs)
 	s.byPath[path] = e
 	s.byID[e.id] = e
 	return nil
@@ -283,13 +287,17 @@ func (s *Server) Export(path string, fsys filesystem.Filesystem, opts ...ExportO
 // SetHandleKey makes this server mint and accept file handles under key
 // instead of a key of its own, drawn at [New].
 //
-// It is what lets a client's handles outlive the Server that minted them. A
-// program that replaces its Server — on a configuration change, or across a
-// restart — and gives the new one the same key and the same export paths
-// keeps every handle its clients hold working: the new Server finds the path
-// a handle names even if nobody has looked it up there yet (see handle.go).
-// Without it every handle is NFS3ERR_BADHANDLE to the next Server, which a
-// Linux client reports as EIO on every file it has open.
+// It is what lets a client's handles outlive the Server that minted them, but
+// only those that do not depend on a generation the Server keeps in memory: the
+// export roots and the files of drivers implementing [Identifier]. A program
+// that replaces its Server and gives the new one the same key and the same
+// export paths keeps those working: the new Server finds the path a handle
+// names even if nobody has looked it up there yet (see handle.go). Every other
+// handle, below a root, is NFS3ERR_STALE on the next Server (v0.17.0 to
+// v0.18.2: this comment used to promise more); use [Server.SetHandleState] to
+// carry the generations over. Without a key every handle is NFS3ERR_BADHANDLE
+// to the next Server, which a Linux client reports as EIO on every file it has
+// open.
 //
 // key must hold at least [HandleKeySize] bytes ([ErrHandleKey] otherwise);
 // [NewHandleKey] draws one. It is copied. Keep it secret: it authenticates
@@ -312,13 +320,55 @@ func (s *Server) SetHandleKey(key []byte) error {
 	if s.started {
 		return ErrServing
 	}
-	s.handles = newHandleStoreWith(key, s.handles.epoch)
+	s.rekey(newHandleStoreWith(key, s.handles.epoch))
+	return nil
+}
+
+// SetHandleState makes this server mint and accept file handles under the key
+// of st and keep its generation table in st, so that the next Server given the
+// same st honours the handles of this one below the export roots too, with the
+// history of every change this one made (see [HandleState]). The Servers of one
+// state share one filesystem lock; a Server whose export id the next one binds
+// to a different filesystem value is cut off below the root (STALE).
+//
+// Without it, [Server.SetHandleKey] alone keeps only the handles that do not
+// depend on a generation of the Server: those of the export roots and of
+// drivers implementing [Identifier]. Since v0.17.0 and until this method, a
+// handle of any other file went NFS3ERR_STALE on the next Server (availability
+// only: STALE is a fail-closed answer, and nothing resolved to another file).
+//
+// An export id published over a different filesystem value than the one the
+// state last saw for it has its handles below the root answered STALE, so give
+// [ExportIdentity] to tell apart exports of one name over different images.
+//
+// Call it before Serve ([ErrServing] after), instead of [Server.SetHandleKey].
+// Exports already added are re-keyed; handles minted before the call are no
+// longer valid. A nil st is [ErrHandleKey].
+func (s *Server) SetHandleState(st *HandleState) error {
+	if st == nil {
+		return ErrHandleKey
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return ErrServing
+	}
+	s.rekey(newHandleStoreShared(st, s.handles.epoch))
+	// One filesystem lock for every Server of the state: the operation and the
+	// update of the shared table that records it are one step.
+	s.fsmu = st.fsmu
+	return nil
+}
+
+// rekey installs h and re-derives the id of every export. The caller holds mu.
+func (s *Server) rekey(h *handleStore) {
+	s.handles = h
 	s.byID = make(map[uint64]*export, len(s.byPath))
 	for _, e := range s.byPath {
-		e.id = s.handles.exportID(e.path, e.ident)
+		e.id = h.exportID(e.path, e.ident)
 		s.byID[e.id] = e
+		e.tok = h.gens.bind(e.id, e.fs)
 	}
-	return nil
 }
 
 // exportByPath looks up an export by the path a client mounted.

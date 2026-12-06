@@ -208,6 +208,24 @@ is documented rather than merely implemented. A handle is 60 bytes:
   another key is `NFS3ERR_BADHANDLE`; with a shared key
   (`Server.SetHandleKey`) and a driver that reports identity, handles keep
   working across a restart.
+- **Replacing a Server in one process.** `SetHandleKey` alone keeps only the
+  export roots and the `Identifier` drivers (v0.17.0 to v0.18.2 documented
+  more, and every other handle went `STALE`: availability only, it fails
+  closed). From v0.19.0, give the successive Servers one `nfs.NewHandleState(key)`
+  through `Server.SetHandleState`: it carries the generation table (salt,
+  counter, per-path generations) over, so a handle below the root survives and
+  a path removed then created again still answers `STALE`. An export id
+  published over another filesystem value answers `STALE` below its root: each
+  export binding carries a token, and a Server whose binding is no longer
+  current (replaced by another filesystem value, even by a Server that never
+  serves, or pruned) answers `STALE` to every handle, the root included, until
+  it is stopped; stop it before the next one is built. A RENAME
+  never lets a handle name another object: it keeps working on the Server that
+  renamed and answers `STALE` on the next one. The state also owns the
+  filesystem lock, shared by every Server using it, so a filesystem operation
+  and its table update are one step. `HandleState.Prune(s)` releases the
+  entries of exports the Server no longer serves. It lives in the process: a
+  restart keeps only roots and `Identifier` drivers.
 - **The handle table is bounded, with LRU eviction.** It holds at most 2²⁰
   paths; past that the least recently used entry is dropped, so a client
   walking a huge tree cannot make the server refuse every new path for ever.

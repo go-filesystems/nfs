@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"math"
 	"os"
 	"time"
@@ -536,7 +537,7 @@ func (s *Server) procCreate(c *rpc.Call) rpc.Status {
 	// An UNCHECKED create over an existing file truncates the same object; only
 	// a new file is a new identity.
 	if !existed {
-		s.handles.gens.forget(e.id, full)
+		s.handles.gens.forget(e.id, e.tok, full)
 	}
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
@@ -571,7 +572,7 @@ func (s *Server) procMkdir(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
-	s.handles.gens.forget(e.id, full)
+	s.handles.gens.forget(e.id, e.tok, full)
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
 }
@@ -609,7 +610,7 @@ func (s *Server) procSymlink(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
-	s.handles.gens.forget(e.id, full)
+	s.handles.gens.forget(e.id, e.tok, full)
 	s.createReply(c, e, dir, full, before, true)
 	return rpc.StatusSuccess
 }
@@ -695,7 +696,7 @@ func (s *Server) removeCommon(c *rpc.Call, wantDir bool) rpc.Status {
 		wccFail(c.Res, statusFor(err, StatusIO), before, StatusOK)
 		return rpc.StatusSuccess
 	}
-	s.handles.gens.forget(e.id, full)
+	s.handles.gens.forget(e.id, e.tok, full)
 	after, afterSt := s.attrFor(e, dir)
 	c.Res.Uint32(uint32(StatusOK))
 	encodeWcc(c.Res, before, true, after, afterSt)
@@ -758,10 +759,18 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 		// client retries (or, past the window, gets the I/O error).
 		return renameFail(movedSt, fromBefore, toBefore, StatusOK, toBeforeSt)
 	}
+	// The identity of the moved object carries the server generation unless the
+	// driver gives one for this very object: an Identifier that answers
+	// ErrUnsupported falls back to the generation table (see objectOf).
+	usesGens := true
+	if id, ok := fromE.fs.(Identifier); ok {
+		_, _, ierr := id.Identity(fromFull)
+		usesGens = errors.Is(ierr, errors.ErrUnsupported)
+	}
 	if err := fromE.fs.Rename(fromFull, toFull); err != nil {
 		return renameFail(statusFor(err, StatusIO), fromBefore, toBefore, StatusOK, toBeforeSt)
 	}
-	s.handles.rename(fromE.id, fromFull, toFull, movedSt == StatusOK && moved.ftype == ftypeDir, moved.obj, true)
+	s.handles.rename(fromE.id, fromE.tok, fromFull, toFull, movedSt == StatusOK && moved.ftype == ftypeDir, moved.obj, true, usesGens)
 	fromAfter, fromAfterSt := s.attrFor(fromE, fromDir)
 	toAfter, toAfterSt := s.attrFor(toE, toDir)
 	c.Res.Uint32(uint32(StatusOK))
@@ -816,7 +825,7 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	if err := hl.Link(path, linkFull); err != nil {
 		return linkFailure(statusFor(err, StatusIO))
 	}
-	s.handles.gens.forget(e.id, linkFull)
+	s.handles.gens.forget(e.id, e.tok, linkFull)
 	obj, objSt = s.attrFor(e, path)
 	after, afterSt := s.attrFor(linkE, linkDir)
 	c.Res.Uint32(uint32(StatusOK))

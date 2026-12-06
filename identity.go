@@ -122,6 +122,13 @@ func mkObjID(ino, gen uint64) objID {
 // (see [Identifier]) gets a status and no id: the id is never made up from the
 // fallback then, and the status is never NFS3ERR_STALE.
 func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.FileTimes, haveFT bool) (objID, Status) {
+	// A Server whose binding of the export is no longer current (another
+	// filesystem took the id, or the state was pruned) records no history, so
+	// nothing it decodes or mints can be trusted: every handle, the root
+	// included, is STALE.
+	if !s.handles.gens.current(e.id, e.tok) {
+		return objID{}, StatusStale
+	}
 	if id, ok := e.fs.(Identifier); ok {
 		i, g, err := id.Identity(path)
 		switch {
@@ -143,7 +150,7 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 	if path == "/" {
 		return mkObjID(ino, 0), StatusOK
 	}
-	g := s.handles.gens.get(e.id, path)
+	g := s.handles.gens.get(e.id, e.tok, path)
 	// A Times that failed is refused by attrFor, never reaching here, so the
 	// birth time is either always mixed in for this driver or never.
 	if haveFT {
