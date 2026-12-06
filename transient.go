@@ -123,6 +123,15 @@ type transients struct {
 	n             atomic.Int64 // len(since), readable without mu
 	overflowFirst time.Time
 	overflowAt    time.Time
+	max           int // table size; 0 is transientMax (a test sets a small one)
+}
+
+// limit is the number of rows the table holds.
+func (t *transients) limit() int {
+	if t.max > 0 {
+		return t.max
+	}
+	return transientMax
 }
 
 // failing notes one more transient failure of the object and reports whether it
@@ -136,7 +145,8 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 }
 
 // failingBy is failing with the child name (see [whoOf]) the call carried; the
-// row remembers the latest one, and the name is not part of the key.
+// row remembers the FIRST child that failed in the run (who) and whether a
+// second one has (multi), and the name is not part of the key.
 func (t *transients) failingBy(export uint64, path string, who uint64) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
@@ -157,18 +167,33 @@ func (t *transients) failingBy(export uint64, path string, who uint64) (expired 
 	if t.since == nil {
 		t.since = make(map[transientKey]*list.Element)
 	}
-	first := now
-	if len(t.since) >= transientMax {
+	if len(t.since) >= t.limit() {
 		old := t.order.Back()
 		dropped := old.Value.(*transientEntry)
 		delete(t.since, dropped.key)
 		t.order.Remove(old)
 		t.noteDropped(now, dropped)
-		// The table is full: this object comes in on a table that is
-		// overflowing, so it joins the oldest run dropped, if one is still on.
-		if now.Sub(t.overflowAt) <= transientForget {
-			first = t.overflowFirst
-		}
+	}
+	// A new row inherits the oldest run dropped within transientForget, whether
+	// or not the table is full at this moment: the table that evicted a victim's
+	// row and was then emptied by one definite answer is the same overflow, and
+	// an attacker must not be able to un-fill it to hand the victim a fresh
+	// window. The price is early IO: for transientForget after any eviction, an
+	// object that is new to the table (or was evicted) is answered IO at its
+	// first failure when the oldest run dropped is older than transientWindow,
+	// even if nothing else is failing any more. Two consequences:
+	//   - W1: a caller that makes more than transientMax distinct objects fail
+	//     at least every transientForget keeps overflowFirst old indefinitely,
+	//     so every new object's first transient failure is answered IO, on every
+	//     export. The old code did the same while the table stayed full. It is
+	//     fail-fast IO, never a hang, and lapses transientForget after the last
+	//     eviction.
+	//   - W2: with no attacker, an outage over more than transientMax objects
+	//     leaves the table answering IO at first failure for transientForget
+	//     afterwards.
+	first := now
+	if !t.overflowAt.IsZero() && now.Sub(t.overflowAt) <= transientForget {
+		first = t.overflowFirst
 	}
 	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who, false})
 	t.n.Store(int64(len(t.since)))
