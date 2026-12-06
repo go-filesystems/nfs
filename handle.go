@@ -476,6 +476,15 @@ func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj 
 	own := func(el *list.Element) bool {
 		return haveObj && el.Value.(*handleEntry).obj() == obj
 	}
+	// finish records the move in the generation table, then gives every row
+	// that moved the identity its object has at the new path.
+	finish := func() {
+		s.gens.move(export, tok, from, to, dir)
+		for _, m := range mv {
+			m.en.cur = shifted(m.en.obj(), m.gOld, s.gens.get(export, tok, m.to))
+			m.en.hasCur = true
+		}
+	}
 	if !dir {
 		for _, el := range slices.Clone(s.byPath[handleKey{export, to}]) {
 			s.unlink(el)
@@ -487,27 +496,24 @@ func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj 
 				s.unlink(el)
 			}
 		}
-	} else {
-		for el := s.lru.Front(); el != nil; {
-			next := el.Next()
-			en := el.Value.(*handleEntry)
-			switch {
-			case en.k.export != export:
-			case within(en.k.path, to):
-				s.unlink(el)
-			case en.k.path == from && !own(el):
-				s.unlink(el)
-			case within(en.k.path, from):
-				move(el, to+en.k.path[len(from):])
-			}
-			el = next
+		finish()
+		return
+	}
+	for el := s.lru.Front(); el != nil; {
+		next := el.Next()
+		en := el.Value.(*handleEntry)
+		switch {
+		case en.k.export != export:
+		case within(en.k.path, to):
+			s.unlink(el)
+		case en.k.path == from && !own(el):
+			s.unlink(el)
+		case within(en.k.path, from):
+			move(el, to+en.k.path[len(from):])
 		}
+		el = next
 	}
-	s.gens.move(export, tok, from, to, dir)
-	for _, m := range mv {
-		m.en.cur = shifted(m.en.obj(), m.gOld, s.gens.get(export, tok, m.to))
-		m.en.hasCur = true
-	}
+	finish()
 }
 
 // within reports whether p is dir or lies below it.
