@@ -3,7 +3,7 @@ package nfs
 import (
 	"container/list"
 	"crypto/sha256"
-	"encoding/binary"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -36,12 +36,15 @@ const transientForget = 10 * transientWindow
 //   - The price is fairness, in two forms. With more than transientMax objects
 //     failing at once for longer than a window, a new failing object may be
 //     answered IO at its first failure. And a row that stops failing is NOT
-//     removed (only a definite answer to the same call, or eviction, removes
+//     removed (only a definite answer to the same handle, procedure and child, or eviction, removes
 //     it): it is kept until it is evicted, or forgotten at its next failure
 //     after transientForget, so a new object can be answered IO for up to
 //     transientForget (300 s) after an overload ends, and a failure in a
 //     directory that failed less than transientForget ago continues that run
 //     instead of starting a window.
+//   - A row follows one child (see transientEntry): a client that retries a
+//     failing child less often than every transientWindow can have its run
+//     restarted by another child that fails and is answered.
 //   - A window is keyed by the OBJECT (the handle and the procedure), never by
 //     a name a client chose: a spray of names costs one row, so it cannot fill
 //     the table or push other callers' rows out (see [callWindowKey]).
@@ -71,18 +74,27 @@ type transientSpan struct{ first, last time.Time }
 type transientEntry struct {
 	key transientKey
 	transientSpan
-	who uint64 // the child name last failing under this key; 0 = none (see whoOf)
+	// who is the child whose run the row follows (0 = none, see whoOf): the
+	// first one to fail, until it has not failed for a window (whoSeen is when it
+	// last did), when the next child to fail takes over. A sibling that fails and
+	// is answered therefore cannot end a run that is being retried, and a child
+	// that is never retried cannot pin the row.
+	who     uint64
+	whoSeen time.Time
 }
 
-// whoOf is a fixed-size stand-in for the name a call carries, so the row can
-// tell whether a definite answer is about the name that is failing. It is never
-// part of the key: names do not make rows. "" is 0 (no name).
+// whoSeed keys whoOf per process, so a client cannot choose two names that
+// collide.
+var whoSeed = maphash.MakeSeed()
+
+// whoOf is a fixed-size, keyed stand-in for the name a call carries, so the row
+// can tell whether a definite answer is about the name that is failing. It is
+// never part of the key: names do not make rows. "" is 0 (no name).
 func whoOf(name string) uint64 {
 	if name == "" {
 		return 0
 	}
-	sum := sha256.Sum256([]byte(name))
-	return binary.BigEndian.Uint64(sum[:8]) | 1<<63
+	return maphash.String(whoSeed, name) | 1
 }
 
 // transients remembers since when each object has been answering a transient
@@ -124,9 +136,13 @@ func (t *transients) failingBy(export uint64, path string, who uint64) (expired 
 	k := keyOf(export, path)
 	if el, ok := t.since[k]; ok {
 		en := el.Value.(*transientEntry)
-		en.who = who
 		if now.Sub(en.last) > transientForget {
 			en.first = now // silent for long: a fresh run
+			en.who, en.whoSeen = who, now
+		} else if en.who == who {
+			en.whoSeen = now
+		} else if en.who == 0 || now.Sub(en.whoSeen) > transientWindow {
+			en.who, en.whoSeen = who, now // the followed child is not being retried
 		}
 		en.last = now
 		t.order.MoveToFront(el)
@@ -148,7 +164,7 @@ func (t *transients) failingBy(export uint64, path string, who uint64) (expired 
 			first = t.overflowFirst
 		}
 	}
-	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who})
+	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who, now})
 	t.n.Store(int64(len(t.since)))
 	return now.Sub(first) > transientWindow
 }
@@ -175,8 +191,8 @@ func (t *transients) recovered(export uint64, path string) {
 }
 
 // recoveredBy forgets the object when the definite answer is about what is
-// failing: who is 0 (no name), or the row has no name, or both name the same
-// child. A sibling's answer leaves a failing child's window running, so a hard
+// failing: the row has no name, or both name the same child. A call whose name
+// is empty (who 0, answered INVAL without the driver) clears no named row. A sibling's answer leaves a failing child's window running, so a hard
 // mount cannot be kept in JUKEBOX by alternating names.
 func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 	if t.n.Load() == 0 {
@@ -184,7 +200,7 @@ func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 	}
 	t.mu.Lock()
 	k := keyOf(export, path)
-	if el, ok := t.since[k]; ok && (who == 0 || el.Value.(*transientEntry).who == 0 || el.Value.(*transientEntry).who == who) {
+	if el, ok := t.since[k]; ok && (el.Value.(*transientEntry).who == 0 || el.Value.(*transientEntry).who == who) {
 		t.order.Remove(el)
 		delete(t.since, k)
 	}

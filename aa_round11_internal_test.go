@@ -201,3 +201,91 @@ func TestNoteDroppedEdges(t *testing.T) {
 		t.Errorf("a run silent for exactly transientForget left nothing")
 	}
 }
+
+// LOOKUP(dir, "") is answered INVAL without the driver, and carries no name: it
+// must not end the run of a named failing child, however often it is sent.
+func TestEmptyNameAnswerDoesNotEndAChildsRun(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 11_800_000)
+	dir := []byte("a-dir")
+	var got Status
+	for i := 0; i < 30; i++ { // 600 s, a retry and an empty name every 20 s
+		got = replyProc(s, procLookup, dir, "a", StatusJukebox)
+		replyProc(s, procLookup, dir, "", StatusInval)
+		*now = now.Add(20 * time.Second)
+	}
+	if got != StatusIO {
+		t.Errorf("after 600 s of LOOKUP(dir, \"\"): %v, want IO", got)
+	}
+}
+
+// A sibling that fails and is answered, again and again, never gives the child
+// that is being retried a fresh window.
+func TestFlappingSiblingDoesNotRestartAChildsRun(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 12_000_000)
+	dir := []byte("a-dir")
+	var got Status
+	for i := 0; i < 30; i++ {
+		// The sibling comes first, so the followed child's last failure is up to
+		// 20 s old when it fails: its retries must keep it the followed one.
+		replyProc(s, procLookup, dir, "flap", StatusJukebox)
+		replyProc(s, procLookup, dir, "flap", StatusOK)
+		got = replyProc(s, procLookup, dir, "victim", StatusJukebox)
+		if i >= 2 && got != StatusIO { // 40 s in: the window has passed, at every step
+			t.Fatalf("step %d: %v, want IO", i, got)
+		}
+		*now = now.Add(20 * time.Second)
+	}
+	if got != StatusIO {
+		t.Errorf("a retried child beside a flapping sibling: %v, want IO", got)
+	}
+}
+
+// A child that failed first and is never retried does not pin the row: once it
+// has been idle for a window the next child to fail takes the row over, and that
+// child's answer ends the run.
+func TestAbandonedChildDoesNotPinTheRow(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 12_100_000)
+	dir := []byte("a-dir")
+	replyProc(s, procLookup, dir, "abandoned", StatusJukebox)
+	*now = now.Add(20 * time.Second)
+	replyProc(s, procLookup, dir, "victim", StatusJukebox) // not yet: abandoned is only 20 s idle
+	replyProc(s, procLookup, dir, "victim", StatusOK)      // so this answer is not the followed child's
+	*now = now.Add(20 * time.Second)
+	replyProc(s, procLookup, dir, "victim", StatusJukebox) // 40 s idle: victim takes over
+	replyProc(s, procLookup, dir, "victim", StatusOK)      // ends the run
+	*now = now.Add(200 * time.Second)
+	if got := replyProc(s, procLookup, dir, "victim", StatusJukebox); got != StatusJukebox {
+		t.Errorf("the first failure of a new blip, 200 s later: %v, want JUKEBOX", got)
+	}
+}
+
+// A sibling that fails and then recovers does not give the first failing child a
+// fresh window: the row stays the first child's until that child is answered.
+func TestSiblingFailureAndRecoveryKeepsTheFirstChildsRun(t *testing.T) {
+	s, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := clockAt(t, 11_900_000)
+	dir := []byte("a-dir")
+	replyProc(s, procLookup, dir, "a", StatusJukebox)
+	*now = now.Add(transientWindow / 2)
+	replyProc(s, procLookup, dir, "b", StatusJukebox)
+	replyProc(s, procLookup, dir, "b", StatusOK)
+	*now = now.Add(transientWindow/2 + time.Second)
+	if got := replyProc(s, procLookup, dir, "a", StatusJukebox); got != StatusIO {
+		t.Errorf("child a after a sibling failed and recovered: %v, want IO", got)
+	}
+}
