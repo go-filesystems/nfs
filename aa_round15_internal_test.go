@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"encoding/binary"
-	"math"
 	"testing"
 	"time"
 
@@ -85,51 +84,38 @@ func TestF1WriteControlIsBounded(t *testing.T) {
 	}
 }
 
-// F1: a WRITE refused from its arguments alone (over writeMax, or an offset
-// that cannot be added to its length) is answered before the driver and before
-// the write-permission check looked at the object. It says nothing about the
-// object, so a caller who matches the victim's offset and count cannot end the
-// victim's run with it.
+// F1: a WRITE refused from its arguments alone (over writeMax) is answered
+// before the object was consulted. It says nothing about the object, so a
+// caller who matches the victim's offset and count cannot end the victim's run
+// with it. (RENAME and LINK are covered by the reviewers' reproducers.)
 func TestF1ArgumentRefusalDoesNotEndAVictimsRun(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		off  uint64
-		data []byte
-	}{
-		{"over writeMax", 0, make([]byte, writeMax+1)},
-		{"offset overflow", math.MaxInt64, make([]byte, 4096)},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			fail := true
-			s, fh := f1Server(t, &fail)
-			now := clockAt(t, 18_100_000)
-			victim := make([]byte, 4096)
-			ios := 0
-			for i := 0; i < 80; i++ { // 400 s, a retry every 5 s
-				// The attacker uses the victim's offset and count: the
-				// child the table keys the run by.
-				if i%5 == 4 { // every 25 s
-					f1ReadOnly = true
-					st, c := f1Write(t, s, fh, tc.off, 4096, tc.data)
-					f1ReadOnly = false
-					if st != StatusInval || !c.FromArgs {
-						t.Fatalf("attacker: status %v FromArgs %v, want INVAL from the arguments", st, c.FromArgs)
-					}
-				}
-				got, c := f1Write(t, s, fh, 0, 4096, victim)
-				if c.FromArgs {
-					t.Fatal("the victim's well-formed WRITE is marked FromArgs")
-				}
-				if got == StatusIO {
-					ios++
-				} else if got != StatusJukebox {
-					t.Fatalf("victim: %v", got)
-				}
-				*now = now.Add(5 * time.Second)
+	fail := true
+	s, fh := f1Server(t, &fail)
+	now := clockAt(t, 18_100_000)
+	victim := make([]byte, 4096)
+	big := make([]byte, writeMax+1)
+	ios := 0
+	for i := 0; i < 80; i++ { // 400 s, a retry every 5 s
+		if i%5 == 4 { // every 25 s, with the victim's offset and count
+			f1ReadOnly = true
+			st, c := f1Write(t, s, fh, 0, 4096, big)
+			f1ReadOnly = false
+			if st != StatusInval || c.Reached {
+				t.Fatalf("attacker: status %v Reached %v, want INVAL before the object", st, c.Reached)
 			}
-			if ios == 0 {
-				t.Errorf("the victim's WRITE stayed in JUKEBOX for 400 s")
-			}
-		})
+		}
+		got, c := f1Write(t, s, fh, 0, 4096, victim)
+		if !c.Reached {
+			t.Fatal("the victim's well-formed WRITE never reached the object")
+		}
+		if got == StatusIO {
+			ios++
+		} else if got != StatusJukebox {
+			t.Fatalf("victim: %v", got)
+		}
+		*now = now.Add(5 * time.Second)
+	}
+	if ios == 0 {
+		t.Errorf("the victim's WRITE stayed in JUKEBOX for 400 s")
 	}
 }

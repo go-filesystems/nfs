@@ -133,13 +133,20 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		// export's ROFS, PERM) says nothing about the object and is not shared by
 		// the other callers of the same handle: it must not clear the window an
 		// accepted caller is counting down, so it is left alone.
-		// An answer the procedure made from its arguments alone (FromArgs) is
-		// no more about the object: a caller who matches the victim's offset and
-		// count could otherwise end the victim's run with an oversized WRITE.
-		if callerRefusal(st) || c.FromArgs {
+		if callerRefusal(st) {
 			return rs
 		}
+		// ⛔ A definite answer ends a run only if the procedure REACHED the
+		// object (c.Reached, set by attrOfC after every check made from the
+		// arguments alone). An INVAL for an oversized WRITE, a bad name, a
+		// forged second handle or an XDEV is the same for any object: a caller
+		// who matches the victim's child could otherwise end the victim's run
+		// with it. Opt-in, so a procedure added later that forgets it can only
+		// fail to end a run early, never end another caller's.
 		definite := st != StatusJukebox && st != StatusIO
+		if definite && !c.Reached {
+			return rs
+		}
 		if st == StatusIO || (definite && s.transientStat.idle()) {
 			return rs
 		}
@@ -158,6 +165,16 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		}
 		return rs
 	}
+}
+
+// attrOfC is attrOf for a procedure answering a call: it marks the call
+// [rpc.Call.Reached], because from here on an answer is about the object. A
+// procedure calls it only after every check made from its arguments alone.
+//
+// The caller must hold [Server.fsmu].
+func (s *Server) attrOfC(c *rpc.Call, e *export, path string, want objID) (fattr, Status) {
+	c.Reached = true
+	return s.attrOf(e, path, want)
 }
 
 // callerRefusal reports a status that answers for the caller, not the object.
@@ -277,7 +294,7 @@ func (s *Server) procGetAttr(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, st := s.attrOf(e, path, obj)
+	a, st := s.attrOfC(c, e, path, obj)
 	s.fsmu.Unlock()
 	c.Res.Uint32(uint32(st))
 	if st == StatusOK {
@@ -298,7 +315,7 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	dirAttr, dirSt := s.attrOf(e, dir, dirObj)
+	dirAttr, dirSt := s.attrOfC(c, e, dir, dirObj)
 	var objAttr fattr
 	objSt := dirSt
 	switch {
@@ -347,7 +364,7 @@ func (s *Server) procAccess(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, st := s.attrOf(e, path, obj)
+	a, st := s.attrOfC(c, e, path, obj)
 	s.fsmu.Unlock()
 	if st != StatusOK {
 		c.Res.Uint32(uint32(st))
@@ -376,7 +393,7 @@ func (s *Server) procReadlink(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	if aSt == StatusStale {
 		s.fsmu.Unlock()
 		c.Res.Uint32(uint32(StatusStale))
@@ -439,7 +456,7 @@ func (s *Server) procRead(c *rpc.Call) rpc.Status {
 	} else {
 		s.fsmu.Lock()
 	}
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	if aSt != StatusOK {
 		st = aSt
 	} else if a.ftype == ftypeDir {
@@ -637,7 +654,7 @@ func (s *Server) readdirCommon(c *rpc.Call) (e *export, path string, names []str
 	if st != StatusOK {
 		return e, path, nil, 0, fattr{}, st, false
 	}
-	dirAttr, st = s.attrOf(e, path, obj)
+	dirAttr, st = s.attrOfC(c, e, path, obj)
 	if st != StatusOK {
 		return e, path, nil, 0, fattr{}, st, false
 	}
@@ -859,7 +876,7 @@ func (s *Server) procFsstat(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	s.fsmu.Unlock()
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))
@@ -899,7 +916,7 @@ func (s *Server) procFsinfo(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	s.fsmu.Unlock()
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))
@@ -941,7 +958,7 @@ func (s *Server) procPathconf(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	s.fsmu.Unlock()
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))

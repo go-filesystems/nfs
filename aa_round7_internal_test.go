@@ -199,6 +199,7 @@ func replyWith(s *Server, fh []byte, st Status) Status {
 	c := &rpc.Call{Args: xdr.NewDecoder(append([]byte(nil), args.Bytes()...)), Res: res}
 	p := s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
 		_, _ = c.Args.Opaque() // the procedure consumes its arguments
+		c.Reached = true
 		c.Res.Uint32(uint32(st))
 		c.Res.Uint32(7) // a body after the status
 		return rpc.StatusSuccess
@@ -501,6 +502,7 @@ func TestDispatcherWithoutAHandleAndTheIdlePath(t *testing.T) {
 		return testing.AllocsPerRun(50, func() {
 			c := &rpc.Call{Args: xdr.NewDecoder(raw), Res: xdr.NewEncoder(nil)}
 			s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
+				c.Reached = true
 				c.Res.Uint32(uint32(StatusOK))
 				return rpc.StatusSuccess
 			})(c)

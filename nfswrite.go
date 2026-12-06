@@ -224,7 +224,7 @@ func (s *Server) procSetAttr(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, beforeSt := s.attrOf(e, path, obj)
+	before, beforeSt := s.attrOfC(c, e, path, obj)
 	if beforeSt != StatusOK {
 		wccFail(c.Res, beforeSt, fattr{}, beforeSt)
 		return rpc.StatusSuccess
@@ -294,11 +294,6 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, st, fattr{}, st)
 		return rpc.StatusSuccess
 	}
-	// ⛔ Both refusals below are made from the arguments, before attrOf or
-	// mayWrite looked at the object: FromArgs keeps them from ending a run of
-	// failures that another caller's WRITE on the same handle is counting. It
-	// is set for the checks and cleared once both have passed.
-	c.FromArgs = true
 	if len(data) > writeMax {
 		wccFail(c.Res, StatusInval, fattr{}, StatusNoEnt)
 		return rpc.StatusSuccess
@@ -311,10 +306,9 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, StatusInval, fattr{}, StatusNoEnt)
 		return rpc.StatusSuccess
 	}
-	c.FromArgs = false
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	before, beforeSt := s.attrOf(e, path, obj)
+	before, beforeSt := s.attrOfC(c, e, path, obj)
 	if beforeSt != StatusOK {
 		wccFail(c.Res, beforeSt, fattr{}, beforeSt)
 		return rpc.StatusSuccess
@@ -475,7 +469,7 @@ func (s *Server) createReply(c *rpc.Call, e *export, dir, full string, before fa
 //
 // The caller must hold [Server.fsmu].
 func (s *Server) mutablePrologue(c *rpc.Call, e *export, dir string, dirObj objID) (before fattr, st Status) {
-	before, st = s.attrOf(e, dir, dirObj)
+	before, st = s.attrOfC(c, e, dir, dirObj)
 	if st != StatusOK {
 		return fattr{}, st
 	}
@@ -637,7 +631,7 @@ func (s *Server) procMknod(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	before, beforeSt := s.attrOf(e, dir, dirObj)
+	before, beforeSt := s.attrOfC(c, e, dir, dirObj)
 	s.fsmu.Unlock()
 	if beforeSt == StatusStale {
 		wccFail(c.Res, StatusStale, fattr{}, StatusStale)
@@ -807,7 +801,7 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 	}
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
-	obj, objSt := s.attrOf(e, path, srcObj)
+	obj, objSt := s.attrOfC(c, e, path, srcObj)
 	before, st := s.mutablePrologue(c, linkE, linkDir, linkDirObj)
 	linkFailure := func(st Status) rpc.Status {
 		c.Res.Uint32(uint32(st))
@@ -862,7 +856,7 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOf(e, path, obj)
+	a, aSt := s.attrOfC(c, e, path, obj)
 	var syncErr error
 	if vs, ok := e.fs.(volumeSyncer); ok && aSt == StatusOK && s.mayWrite(c, e) {
 		// What an UNSTABLE WRITE left in the driver (see procWrite) goes to the

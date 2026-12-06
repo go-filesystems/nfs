@@ -70,6 +70,7 @@ func readCall(s *Server, fh []byte, offset uint64, st Status) Status {
 	c := &rpc.Call{Proc: procRead, Args: xdr.NewDecoder(append([]byte(nil), args.Bytes()...)), Res: res}
 	p := s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
 		_, _ = c.Args.Opaque()
+		c.Reached = true
 		c.Res.Uint32(uint32(st))
 		return rpc.StatusSuccess
 	})

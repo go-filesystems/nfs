@@ -114,6 +114,7 @@ func replyProc(s *Server, proc uint32, fh []byte, name string, st Status) Status
 	c := &rpc.Call{Proc: proc, Args: xdr.NewDecoder(append([]byte(nil), args.Bytes()...)), Res: res}
 	p := s.jukeboxBounded(func(c *rpc.Call) rpc.Status {
 		_, _ = c.Args.Opaque()
+		c.Reached = true // the fake answers about the object
 		c.Res.Uint32(uint32(st))
 		return rpc.StatusSuccess
 	})
