@@ -202,7 +202,10 @@ func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 // a failure that misses a full table inherits the age of the oldest run dropped
 // (see [transientMax]); only fairness is given up, under overload.
 func (t *transients) bound(export uint64, key string, st Status) Status {
-	return t.boundBy(export, key, 0, st)
+	if st == StatusJukebox && t.failing(export, key) {
+		return StatusIO
+	}
+	return st
 }
 
 // boundBy is bound for a call that names a child (see [whoOf]).
