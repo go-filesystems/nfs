@@ -831,7 +831,8 @@ func (s *Server) procLink(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	if st != StatusOK {
-		// The link directory is the keyed object (see callWindowKey).
+		// The run key is the source handle; this status is about the link
+		// directory, and who (see callWindowKey) holds that handle and the name.
 		c.Reached = allowed
 		return linkFailure(st)
 	}
@@ -882,9 +883,13 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	s.fsmu.Lock()
-	a, aSt := s.attrOfC(c, e, path, obj)
+	a, aSt := s.attrOf(e, path, obj)
+	allowed := s.mayWrite(c, e)
+	// Only a caller that may write has its answer count: a read-only caller
+	// gets OK without a Sync, which says nothing about the object's medium.
+	c.Reached = allowed
 	var syncErr error
-	if vs, ok := e.fs.(volumeSyncer); ok && aSt == StatusOK && s.mayWrite(c, e) {
+	if vs, ok := e.fs.(volumeSyncer); ok && aSt == StatusOK && allowed {
 		// What an UNSTABLE WRITE left in the driver (see procWrite) goes to the
 		// medium now: a client that was told "committed" must be right.
 		syncErr = vs.Sync()

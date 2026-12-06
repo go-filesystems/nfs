@@ -61,6 +61,28 @@ func TestS4DefiniteAnswerEndsTheRun(t *testing.T) {
 	}
 }
 
+// COMMIT marks the call only for a caller that may write: a read-only
+// caller's OK (no Sync was made) must never end a run.
+func TestS4CommitReachedOnlyForWriter(t *testing.T) {
+	for _, readOnly := range []bool{true, false} {
+		fail := false
+		s, _, f := rvServer(t, &fail)
+		rvReadOnly = readOnly
+		a := xdr.NewEncoder(nil)
+		a.Opaque(f)
+		a.Uint64(0)
+		a.Uint32(0)
+		c := &rpc.Call{Proc: procCommit, Args: xdr.NewDecoder(a.Bytes()), Res: xdr.NewEncoder(nil)}
+		if rs := s.procCommit(c); rs != rpc.StatusSuccess {
+			t.Fatalf("rpc status %v", rs)
+		}
+		rvReadOnly = false
+		if c.Reached == readOnly {
+			t.Errorf("readOnly=%v: Reached=%v", readOnly, c.Reached)
+		}
+	}
+}
+
 func staleHandle(s *Server) []byte {
 	var bogus objID
 	bogus[0] = 0x5a
