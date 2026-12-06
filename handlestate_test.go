@@ -1,6 +1,8 @@
 package nfs
 
 import (
+	"bytes"
+	"errors"
 	"strconv"
 	"sync"
 	"testing"
@@ -15,6 +17,8 @@ type plainFS struct{ filesystem.Filesystem }
 func newPlain() *plainFS {
 	return &plainFS{treeFS{dirs: map[string][]string{"/": {"a"}, "/a": {"f", "g"}}}}
 }
+
+func stateKey2(t *testing.T) []byte { return bytes.Repeat([]byte{7}, HandleKeySize) }
 
 func stateKey(t *testing.T) []byte {
 	t.Helper()
@@ -210,6 +214,13 @@ func TestSetHandleStateRefusals(t *testing.T) {
 	}
 	if _, err := NewHandleState([]byte("short")); err != ErrHandleKey {
 		t.Fatalf("short key: %v", err)
+	}
+	old := randRead
+	randRead = func([]byte) (int, error) { return 0, errors.New("no entropy") }
+	_, err := NewHandleState(stateKey2(t))
+	randRead = old
+	if err == nil {
+		t.Fatal("a state was drawn without entropy")
 	}
 	st := newState(t)
 	s.started = true
