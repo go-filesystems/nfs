@@ -110,10 +110,10 @@ func TestMultiRunEndsBySilenceOnly(t *testing.T) {
 	tr.failingBy(1, k, whoOf("a"))
 	tr.failingBy(1, k, whoOf("b"))
 	tr.recoveredBy(1, k, whoOf("a"))
-	tr.recoveredBy(1, k, whoOf("b"))
 	tr.recoveredBy(1, k, 0)
+	tr.recoveredBy(1, k, whoOf("c")) // never failed in this run
 	if tr.idle() {
-		t.Fatal("an answer ended a run two children failed in")
+		t.Fatal("an answer ended a run another child is still failing in")
 	}
 	*now = now.Add(transientForget + time.Second)
 	if tr.failingBy(1, k, whoOf("a")) {

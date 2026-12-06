@@ -174,6 +174,21 @@ func callWindowKey(proc uint32, fh []byte, args *xdr.Decoder) (key string, who u
 		if name, err := args.Opaque(); err == nil {
 			who = whoOf(string(name))
 		}
+	default:
+		// A procedure with no name still has what tells one call from another:
+		// the offset and count that follow the handle (READ, WRITE, COMMIT,
+		// READDIR's cookie). They stand in for the child, so the answer to a
+		// read of one range does not end the run of another range that is
+		// failing. GETATTR and the like carry nothing: who 0.
+		n := args.Remaining()
+		if n > 12 {
+			n = 12
+		}
+		if n > 0 {
+			if b, err := args.Fixed(n); err == nil {
+				who = whoOf(string(b))
+			}
+		}
 	}
 	return key, who
 }
