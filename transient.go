@@ -45,8 +45,11 @@ const transientForget = 10 * transientWindow
 //   - THE BOUND, exactly: from a caller's first transient failure on a
 //     (handle, procedure, child), JUKEBOX lasts at most transientWindow plus one
 //     retry, whatever other children do, provided the caller retries at least
-//     every transientForget. No answer to a sibling ends or restarts a run once
-//     two children have failed in it (see transientEntry). The price is early
+//     every transientForget. No answer to a sibling ends or restarts a run: it
+//     ends when every child that failed in it has been answered (up to
+//     transientKids children are named; past that, by silence alone), so a blip
+//     that all its children were answered for leaves nothing behind (see
+//     transientEntry). The price is early
 //     IO, never a hang: a child that fails in a run another child has kept
 //     failing for over a window is answered IO at once, which is fair because
 //     the directory really is failing; and a child that keeps failing keeps
@@ -81,14 +84,41 @@ type transientSpan struct{ first, last time.Time }
 type transientEntry struct {
 	key transientKey
 	transientSpan
-	// who is the first child to fail in the run (0 = none, see whoOf). A
-	// definite answer about that child ends the run only while it is the only
-	// child that has failed in it. Once a second child has failed (multi), no
-	// answer ends it: the directory itself is failing, the run belongs to
-	// everyone, and it ends only by silence (transientForget) or eviction. So
-	// no child's answer can restart another child's window.
-	who   uint64
-	multi bool
+	// kids are the children (see whoOf) that have failed in the run and have
+	// not been answered since; n of them are set. A definite answer about a
+	// child removes it, and the run ends when none is left, so a run ends
+	// only when EVERY child that failed in it has been answered: no child's
+	// answer can restart another child's window, and a blip that every
+	// child has been answered for does not poison the next one. More than
+	// len(kids) children at once is over: the run belongs to everyone, and
+	// no answer ends it, only silence (transientForget) or eviction.
+	kids [transientKids]uint64
+	n    uint8
+	over bool
+}
+
+// transientKids is how many children a row names exactly.
+const transientKids = 4
+
+// add notes that child who failed in the run.
+func (e *transientEntry) add(who uint64) {
+	for _, k := range e.kids[:e.n] {
+		if k == who {
+			return
+		}
+	}
+	if int(e.n) < len(e.kids) {
+		e.kids[e.n] = who
+		e.n++
+		return
+	}
+	e.over = true
+}
+
+// restart makes the entry the run of the single child who.
+func (e *transientEntry) restart(who uint64) {
+	e.n, e.over = 0, false
+	e.add(who)
 }
 
 // whoSeed keys whoOf per process, so a client cannot choose two names that
@@ -156,9 +186,9 @@ func (t *transients) failingBy(export uint64, path string, who uint64) (expired 
 		en := el.Value.(*transientEntry)
 		if now.Sub(en.last) > transientForget {
 			en.first = now // silent for long: a fresh run
-			en.who, en.multi = who, false
-		} else if en.who != who {
-			en.multi = true // a second child: the run is the directory's
+			en.restart(who)
+		} else {
+			en.add(who) // a second child: the run is the directory's
 		}
 		en.last = now
 		t.order.MoveToFront(el)
@@ -195,7 +225,9 @@ func (t *transients) failingBy(export uint64, path string, who uint64) (expired 
 	if !t.overflowAt.IsZero() && now.Sub(t.overflowAt) <= transientForget {
 		first = t.overflowFirst
 	}
-	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who, false})
+	en := &transientEntry{key: k, transientSpan: transientSpan{first, now}}
+	en.add(who)
+	t.since[k] = t.order.PushFront(en)
 	t.n.Store(int64(len(t.since)))
 	return now.Sub(first) > transientWindow
 }
@@ -241,9 +273,24 @@ func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 	t.mu.Unlock()
 }
 
-// endsRun reports whether a definite answer about child who ends the run.
+// endsRun notes a definite answer about child who and reports whether the run
+// is over: every child that failed in it has been answered. An answer about a
+// child that has not failed in the run changes nothing.
 func endsRun(en *transientEntry, who uint64) bool {
-	return !en.multi && (en.who == 0 || en.who == who)
+	if en.over {
+		return false
+	}
+	if en.n == 1 && en.kids[0] == 0 {
+		return true // a run with no name (GETATTR...): any answer of its procedure ends it
+	}
+	for i, k := range en.kids[:en.n] {
+		if k == who {
+			en.n--
+			en.kids[i] = en.kids[en.n]
+			break
+		}
+	}
+	return en.n == 0
 }
 
 // bound is THE place a JUKEBOX gets its window. Every producer of NFS3ERR_JUKEBOX
