@@ -133,7 +133,10 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		// export's ROFS, PERM) says nothing about the object and is not shared by
 		// the other callers of the same handle: it must not clear the window an
 		// accepted caller is counting down, so it is left alone.
-		if callerRefusal(st) {
+		// An answer the procedure made from its arguments alone (FromArgs) is
+		// no more about the object: a caller who matches the victim's offset and
+		// count could otherwise end the victim's run with an oversized WRITE.
+		if callerRefusal(st) || c.FromArgs {
 			return rs
 		}
 		definite := st != StatusJukebox && st != StatusIO

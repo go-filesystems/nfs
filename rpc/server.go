@@ -73,6 +73,12 @@ type Call struct {
 	// the clear. A procedure that must not serve an unprotected caller has
 	// to look: nothing else distinguishes the two.
 	TLS *tls.ConnectionState
+	// FromArgs is set by a procedure whose answer came from its arguments
+	// alone, before the backend or the permission check looked at the object
+	// (a size cap, a bound on an offset). Such an answer says nothing about the
+	// object, so a wrapper that tracks the object's health must not take it as
+	// a verdict on it.
+	FromArgs bool
 }
 
 // Proc is a procedure implementation.

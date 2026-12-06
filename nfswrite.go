@@ -294,6 +294,11 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, st, fattr{}, st)
 		return rpc.StatusSuccess
 	}
+	// ⛔ Both refusals below are made from the arguments, before attrOf or
+	// mayWrite looked at the object: FromArgs keeps them from ending a run of
+	// failures that another caller's WRITE on the same handle is counting. It
+	// is set for the checks and cleared once both have passed.
+	c.FromArgs = true
 	if len(data) > writeMax {
 		wccFail(c.Res, StatusInval, fattr{}, StatusNoEnt)
 		return rpc.StatusSuccess
@@ -306,6 +311,7 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, StatusInval, fattr{}, StatusNoEnt)
 		return rpc.StatusSuccess
 	}
+	c.FromArgs = false
 	s.fsmu.Lock()
 	defer s.fsmu.Unlock()
 	before, beforeSt := s.attrOf(e, path, obj)
