@@ -248,9 +248,8 @@ func TestFlappingSiblingDoesNotRestartAChildsRun(t *testing.T) {
 	}
 }
 
-// A child that failed first and is never retried does not pin the row: once it
-// has been idle for a window the next child to fail takes the row over, and that
-// child's answer ends the run.
+// A child that failed first and is never retried leaves a run two children have
+// failed in: no answer ends it, silence does, after transientForget.
 func TestAbandonedChildDoesNotPinTheRow(t *testing.T) {
 	s, err := New()
 	if err != nil {
@@ -260,12 +259,13 @@ func TestAbandonedChildDoesNotPinTheRow(t *testing.T) {
 	dir := []byte("a-dir")
 	replyProc(s, procLookup, dir, "abandoned", StatusJukebox)
 	*now = now.Add(20 * time.Second)
-	replyProc(s, procLookup, dir, "victim", StatusJukebox) // not yet: abandoned is only 20 s idle
-	replyProc(s, procLookup, dir, "victim", StatusOK)      // so this answer is not the followed child's
+	replyProc(s, procLookup, dir, "victim", StatusJukebox) // a second child: the run is the directory's
+	replyProc(s, procLookup, dir, "victim", StatusOK)      // no answer ends it
 	*now = now.Add(20 * time.Second)
-	replyProc(s, procLookup, dir, "victim", StatusJukebox) // 40 s idle: victim takes over
-	replyProc(s, procLookup, dir, "victim", StatusOK)      // ends the run
-	*now = now.Add(200 * time.Second)
+	if got := replyProc(s, procLookup, dir, "victim", StatusJukebox); got != StatusIO {
+		t.Errorf("40 s into the directory's run: %v, want IO", got)
+	}
+	*now = now.Add(transientForget + time.Second)
 	if got := replyProc(s, procLookup, dir, "victim", StatusJukebox); got != StatusJukebox {
 		t.Errorf("the first failure of a new blip, 200 s later: %v, want JUKEBOX", got)
 	}
