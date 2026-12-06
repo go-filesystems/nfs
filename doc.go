@@ -98,6 +98,8 @@
 // that replaces its Server — on a configuration change or across a restart —
 // keeps its clients' handles working by giving each Server the same key with
 // [Server.SetHandleKey] ([NewHandleKey] draws one) and the same export paths.
+// That keeps the handles of the export roots and of drivers that implement
+// [Identifier]; for every other file see [HandleState] below.
 //
 // A handle also carries the identity of the object it names, and a handle whose
 // object is gone is answered NFS3ERR_STALE (RFC 1813 §2.5), whatever now sits at
@@ -110,9 +112,16 @@
 // NFS3ERR_JUKEBOX); the
 // inode counts only if the driver implements [InodeStability] and says it is
 // stable, which FAT32 and exFAT inodes (a first cluster) are not. A new Server
-// does not share the generation, so only drivers implementing [Identifier]
-// keep their handles across a rebuild; the others' clients look their files up
-// again (STALE); the export root has a fixed identity and survives.
+// does not share the generation unless it is given the same [HandleState]
+// ([NewHandleState], [Server.SetHandleState]): with it, a handle below the
+// export root survives the replacement of a Server in the same process, with
+// the history of every change the old one made; without it, only drivers
+// implementing [Identifier] keep their handles across a rebuild, and the
+// others' clients look their files up again (STALE). The export root has a
+// fixed identity and survives either way. No state outlives the process: a
+// restart keeps only the handles of [Identifier] drivers and of export roots.
+// Published over a different filesystem value, an export id of a shared state
+// answers STALE below its root.
 // A change made behind the Server's back, through another protocol or the host,
 // is seen only through the birth time or an [Identifier].
 //

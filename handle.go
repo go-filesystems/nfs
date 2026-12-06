@@ -78,7 +78,10 @@ import (
 // [Server.rediscover]); after one walk every existing path is known. The key
 // is random per Server unless the caller supplies one with
 // [Server.SetHandleKey], and supplying the same key to the next Server — or
-// to the next process — is what keeps a client's handles working.
+// to the next process — keeps the handles of the export roots and of any
+// driver implementing [Identifier] working. A handle below the root of a
+// driver without an identity also needs the generation table of the Server that
+// minted it, which only a [HandleState] shared by both Servers carries over.
 //
 // # Stale, and what survives what
 //
@@ -227,7 +230,10 @@ type handleStore struct {
 
 	// gens is the per-export generation of drivers that give no object
 	// identity; see gentable.go.
-	gens genTable
+	//
+	// It is a pointer so that successive Servers can share one table through
+	// a [HandleState]; a Server without one owns its own.
+	gens *genTable
 }
 
 // handleEntry is one table row. k.path is where the object is NOW: a RENAME
@@ -264,11 +270,21 @@ func newHandleStoreWith(key []byte, epoch uint64) *handleStore {
 		byID:   make(map[handleID]*list.Element),
 		byPath: make(map[handleKey][]*list.Element),
 		lru:    list.New(),
+		gens:   &genTable{},
 	}
+	s.gens.init(genSalt(s.key, epoch))
+	return s
+}
+
+// genSalt derives the salt of a generation table from the key and a random
+// epoch.
+func genSalt(key []byte, epoch uint64) uint64 {
 	var e [8]byte
 	binary.BigEndian.PutUint64(e[:], epoch)
-	s.gens.init(binary.BigEndian.Uint64(s.hmacOf(domainGen, e[:])))
-	return s
+	m := hmac.New(sha256.New, key)
+	m.Write([]byte(domainGen))
+	m.Write(e[:])
+	return binary.BigEndian.Uint64(m.Sum(nil))
 }
 
 // Domain labels keep the three uses of the one key apart: no export id can

@@ -1,0 +1,25 @@
+# Changelog
+
+## v0.19.0
+
+- Added `HandleState`, `NewHandleState` and `Server.SetHandleState`: successive
+  Servers of a process share the key, the salt, the sequence counter and the
+  per-path generations of every export, so a handle below an export root
+  survives the replacement of a Server, with the history of every change the
+  old one made. An export id published over a different filesystem value than
+  the state last saw for it answers STALE below its root.
+- Documentation: the `SetHandleKey` comment and the package documentation
+  agreed neither with each other nor with the code; they now say that the key
+  alone keeps the export roots and the handles of `Identifier` drivers.
+
+### Known regression, v0.17.0 to v0.18.2
+
+Since v0.17.0 (nfs#59, which gave each Server a random generation salt), a
+Server given the same key with `SetHandleKey` honours only the handles of the
+export roots and of drivers implementing `Identifier`; every other handle
+answers `NFS3ERR_STALE` on the next Server, although the documentation promised
+more. It fails closed (STALE, the client looks the name up again): a cost in
+availability, not in confidentiality or integrity, and no advisory is
+warranted. Programs that replace their Server in one process (go-fileshare on
+an administration change) fix it with `SetHandleState`; a process restart still
+keeps only the roots and the `Identifier` drivers.

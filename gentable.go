@@ -3,6 +3,8 @@ package nfs
 import (
 	"strings"
 	"sync"
+
+	filesystem "github.com/go-filesystems/interface"
 )
 
 // maxGens bounds the generation table of ONE export: the paths the server has
@@ -42,6 +44,8 @@ type genTable struct {
 	seq  uint64
 	max  int
 	ex   map[uint64]*genExport
+	// fsys is the filesystem each export id was last bound to; see bind.
+	fsys map[uint64]filesystem.Filesystem
 
 	// visited counts the entries a RENAME of a directory looked at, so a test
 	// can assert the work is bounded by the subtree and not by the table.
@@ -105,6 +109,37 @@ func (t *genTable) of(export uint64) *genExport {
 		t.ex[export] = x
 	}
 	return x
+}
+
+// bind records that export id now publishes fsys. An id last bound to another
+// filesystem value has its epoch bumped and its table cleared, so every handle
+// of that export below the root fails closed (NFS3ERR_STALE): a table that
+// outlives a Server must not carry a generation from one filesystem over to
+// another. Filesystem values that cannot be compared count as different.
+func (t *genTable) bind(export uint64, fsys filesystem.Filesystem) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if prev, ok := t.fsys[export]; ok && !sameFS(prev, fsys) {
+		x := t.of(export)
+		x.epoch++
+		clear(x.m)
+		clear(x.under)
+	}
+	if t.fsys == nil {
+		t.fsys = make(map[uint64]filesystem.Filesystem)
+	}
+	t.fsys[export] = fsys
+}
+
+// sameFS compares two filesystem values; a dynamic type that is not comparable
+// would panic, and answers "different" (fail closed) instead.
+func sameFS(a, b filesystem.Filesystem) (same bool) {
+	defer func() {
+		if recover() != nil {
+			same = false
+		}
+	}()
+	return a == b
 }
 
 // room makes space for n more entries, or fails the whole export closed.

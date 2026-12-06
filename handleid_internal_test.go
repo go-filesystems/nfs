@@ -145,7 +145,7 @@ func TestRenameMovesOnlyTheObjectItself(t *testing.T) {
 // an export shares its base, which differs between exports.
 func TestGenTableReadsStoreNothing(t *testing.T) {
 	s := idTestStore(t)
-	g := &s.gens
+	g := s.gens
 	first := g.get(1, "/a")
 	for i := range 100000 {
 		if g.get(1, "/d/"+strconv.Itoa(i)) != first {
@@ -165,7 +165,7 @@ func TestGenTableReadsStoreNothing(t *testing.T) {
 // replaces is gone, and a directory takes its subtree.
 func TestGenTableMutationsAreAliasSafe(t *testing.T) {
 	s := idTestStore(t)
-	g := &s.gens
+	g := s.gens
 	base := g.get(1, "/a")
 	g.forget(1, "/a")
 	a := g.get(1, "/a")
@@ -203,7 +203,7 @@ func TestGenTableMutationsAreAliasSafe(t *testing.T) {
 // entries below the two paths, never at the rest of the table.
 func TestGenTableDirRenameWorkIsTheSubtree(t *testing.T) {
 	s := idTestStore(t)
-	g := &s.gens
+	g := s.gens
 	for i := range 5000 {
 		g.forget(1, "/other/"+strconv.Itoa(i))
 	}
@@ -224,7 +224,7 @@ func TestGenTableDirRenameWorkIsTheSubtree(t *testing.T) {
 // so every generation of THAT export changes, and another export keeps its own.
 func TestGenTableBoundFailsTheExportClosed(t *testing.T) {
 	s := idTestStore(t)
-	g := &s.gens
+	g := s.gens
 	g.max = 8
 	g.forget(2, "/keep")
 	keep := g.get(2, "/keep")
@@ -335,7 +335,7 @@ func TestObjectOfMixesTheBirthTime(t *testing.T) {
 // it, so only a directory's rename carries the generations of its subtree.
 func TestGenTableRenameOfAFileLeavesPathsBelowItAlone(t *testing.T) {
 	s := idTestStore(t)
-	g := &s.gens
+	g := s.gens
 	below := g.get(1, "/f/x")
 	f := g.get(1, "/f")
 	g.move(1, "/f", "/g", false)
