@@ -201,9 +201,10 @@ func TestJukeboxBoundedLeavesAnEmptyReplyAlone(t *testing.T) {
 	}
 }
 
-// X2: a procedure that names a child has one window per child name: a sibling's
-// first JUKEBOX is not answered IO because another child of the directory has
-// been failing; a name that cannot be decoded still gets a window.
+// X2: a procedure that names a child has one window per OBJECT (the directory
+// handle and the procedure), not per name: a sibling shares the window of the
+// failing directory (see TestNameSprayCostsOneRow); a name that cannot be
+// decoded still gets a window.
 func TestWindowIsPerChildName(t *testing.T) {
 	s, err := New()
 	if err != nil {
@@ -216,8 +217,8 @@ func TestWindowIsPerChildName(t *testing.T) {
 	if got := replyProc(s, procLookup, dir, "first", StatusJukebox); got != StatusIO {
 		t.Fatalf("the failing child: %v, want IO", got)
 	}
-	if got := replyProc(s, procLookup, dir, "second", StatusJukebox); got != StatusJukebox {
-		t.Errorf("a sibling's first JUKEBOX: %v, want JUKEBOX", got)
+	if got := replyProc(s, procLookup, dir, "second", StatusJukebox); got != StatusIO {
+		t.Errorf("a sibling in the failing directory: %v, want IO (one window per object)", got)
 	}
 	// No name argument: the key is the handle and the procedure alone.
 	replyProc(s, procCreate, dir, "", StatusJukebox)

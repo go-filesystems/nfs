@@ -377,7 +377,8 @@ func TestJukeboxIsProducedOnlyWhereItIsBounded(t *testing.T) {
 	// `return StatusJukebox` inside an allowed function changes the count.
 	allowed := map[string]int{
 		"statusFor":      1, // the classifier
-		"bound":          1, // the one window
+		"bound":          1, // the window of a call with no child name
+		"boundBy":        1, // the window of a call that names a child
 		"unreadNow":      1, // the walk's reading of it
 		"attrForWith":    1, // Stat and Times, each through bound
 		"attrFromStat":   1, // the Times read of a Stat in hand, through bound

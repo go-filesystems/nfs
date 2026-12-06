@@ -3,6 +3,7 @@ package nfs
 import (
 	"container/list"
 	"crypto/sha256"
+	"hash/maphash"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,9 +33,28 @@ const transientForget = 10 * transientWindow
 //     dropped within transientForget, so a dropped object that returns is not
 //     given a fresh window: JUKEBOX ends with IO no later than transientWindow
 //     after the oldest first failure still running.
-//   - The price is fairness under overload only: with more than transientMax
-//     objects failing at once for longer than a window, a new failing object
-//     may be answered IO at its first failure.
+//   - The price is fairness, in two forms. With more than transientMax objects
+//     failing at once for longer than a window, a new failing object may be
+//     answered IO at its first failure. And a row that stops failing is NOT
+//     removed (only a definite answer to the same handle, procedure and child, or eviction, removes
+//     it): it is kept until it is evicted, or forgotten at its next failure
+//     after transientForget, so a new object can be answered IO for up to
+//     transientForget (300 s) after an overload ends, and a failure in a
+//     directory that failed less than transientForget ago continues that run
+//     instead of starting a window.
+//   - THE BOUND, exactly: from a caller's first transient failure on a
+//     (handle, procedure, child), JUKEBOX lasts at most transientWindow plus one
+//     retry, whatever other children do, provided the caller retries at least
+//     every transientForget. No answer to a sibling ends or restarts a run once
+//     two children have failed in it (see transientEntry). The price is early
+//     IO, never a hang: a child that fails in a run another child has kept
+//     failing for over a window is answered IO at once, which is fair because
+//     the directory really is failing; and a child that keeps failing keeps
+//     the run, so IO lasts as long as it does and ends transientForget after
+//     the last failure.
+//   - A window is keyed by the OBJECT (the handle and the procedure), never by
+//     a name a client chose: a spray of names costs one row, so it cannot fill
+//     the table or push other callers' rows out (see [callWindowKey]).
 const transientMax = 1024
 
 // transientClock is the clock the window is read from; a test replaces it.
@@ -61,6 +81,28 @@ type transientSpan struct{ first, last time.Time }
 type transientEntry struct {
 	key transientKey
 	transientSpan
+	// who is the first child to fail in the run (0 = none, see whoOf). A
+	// definite answer about that child ends the run only while it is the only
+	// child that has failed in it. Once a second child has failed (multi), no
+	// answer ends it: the directory itself is failing, the run belongs to
+	// everyone, and it ends only by silence (transientForget) or eviction. So
+	// no child's answer can restart another child's window.
+	who   uint64
+	multi bool
+}
+
+// whoSeed keys whoOf per process, so a client cannot choose two names that
+// collide.
+var whoSeed = maphash.MakeSeed()
+
+// whoOf is a fixed-size, keyed stand-in for the name a call carries, so the row
+// can tell whether a definite answer is about the name that is failing. It is
+// never part of the key: names do not make rows. "" is 0 (no name).
+func whoOf(name string) uint64 {
+	if name == "" {
+		return 0
+	}
+	return maphash.String(whoSeed, name) | 1
 }
 
 // transients remembers since when each object has been answering a transient
@@ -90,6 +132,12 @@ type transients struct {
 // [transientForget], so a failure long after an earlier one is not an old
 // failure that never cleared.
 func (t *transients) failing(export uint64, path string) (expired bool) {
+	return t.failingBy(export, path, 0)
+}
+
+// failingBy is failing with the child name (see [whoOf]) the call carried; the
+// row remembers the latest one, and the name is not part of the key.
+func (t *transients) failingBy(export uint64, path string, who uint64) (expired bool) {
 	now := transientClock()
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -98,6 +146,9 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 		en := el.Value.(*transientEntry)
 		if now.Sub(en.last) > transientForget {
 			en.first = now // silent for long: a fresh run
+			en.who, en.multi = who, false
+		} else if en.who != who {
+			en.multi = true // a second child: the run is the directory's
 		}
 		en.last = now
 		t.order.MoveToFront(el)
@@ -119,7 +170,7 @@ func (t *transients) failing(export uint64, path string) (expired bool) {
 			first = t.overflowFirst
 		}
 	}
-	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}})
+	t.since[k] = t.order.PushFront(&transientEntry{k, transientSpan{first, now}, who, false})
 	t.n.Store(int64(len(t.since)))
 	return now.Sub(first) > transientWindow
 }
@@ -142,17 +193,32 @@ func (t *transients) noteDropped(now time.Time, dropped *transientEntry) {
 // recovered forgets the object: it was read. It is on the path of every
 // successful read, so it takes no lock while nothing fails.
 func (t *transients) recovered(export uint64, path string) {
+	t.recoveredBy(export, path, 0)
+}
+
+// recoveredBy forgets the object when the definite answer is about what is
+// failing: one child has failed in the run and the answer is about it (or the
+// row has no name). A call whose name is empty (who 0, answered INVAL without
+// the driver) clears no named row, and no answer clears a run that two or more
+// children have failed in, so a hard mount cannot be kept in JUKEBOX by
+// alternating names.
+func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 	if t.n.Load() == 0 {
 		return
 	}
 	t.mu.Lock()
 	k := keyOf(export, path)
-	if el, ok := t.since[k]; ok {
+	if el, ok := t.since[k]; ok && endsRun(el.Value.(*transientEntry), who) {
 		t.order.Remove(el)
 		delete(t.since, k)
 	}
 	t.n.Store(int64(len(t.since)))
 	t.mu.Unlock()
+}
+
+// endsRun reports whether a definite answer about child who ends the run.
+func endsRun(en *transientEntry, who uint64) bool {
+	return !en.multi && (en.who == 0 || en.who == who)
 }
 
 // bound is THE place a JUKEBOX gets its window. Every producer of NFS3ERR_JUKEBOX
@@ -166,6 +232,14 @@ func (t *transients) recovered(export uint64, path string) {
 // (see [transientMax]); only fairness is given up, under overload.
 func (t *transients) bound(export uint64, key string, st Status) Status {
 	if st == StatusJukebox && t.failing(export, key) {
+		return StatusIO
+	}
+	return st
+}
+
+// boundBy is bound for a call that names a child (see [whoOf]).
+func (t *transients) boundBy(export uint64, key string, who uint64, st Status) Status {
+	if st == StatusJukebox && t.failingBy(export, key, who) {
 		return StatusIO
 	}
 	return st

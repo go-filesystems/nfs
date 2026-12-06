@@ -144,13 +144,13 @@ func (s *Server) jukeboxBounded(p rpc.Proc) rpc.Proc {
 		if err != nil {
 			return rs
 		}
-		key := callWindowKey(c.Proc, fh, &args)
+		key, who := callWindowKey(c.Proc, fh, &args)
 		if definite {
 			// Only the same procedure's definite answer (OK, NOENT, ...)
 			// ends the run: a GETATTR that answers OK on a handle whose
 			// READ fails must not reset it.
-			s.transientStat.recovered(0, key)
-		} else if s.transientStat.bound(0, key, st) != st {
+			s.transientStat.recoveredBy(0, key, who)
+		} else if s.transientStat.boundBy(0, key, who, st) != st {
 			c.Res.PutUint32At(mark, uint32(StatusIO))
 		}
 		return rs
@@ -162,19 +162,20 @@ func callerRefusal(st Status) bool {
 	return st == StatusAccess || st == StatusROFS || st == StatusPerm
 }
 
-// callWindowKey is the window of one call: the procedure, the handle it began
-// with, and, for a procedure that names a child of a directory handle, that
-// name, so another child's first JUKEBOX does not inherit the window of a
-// sibling. args has consumed the handle.
-func callWindowKey(proc uint32, fh []byte, args *xdr.Decoder) string {
-	key := fhWindowKey(fh) + "\x00proc:" + strconv.FormatUint(uint64(proc), 10)
+// callWindowKey is the window of one call: the procedure and the handle it
+// began with. The child name a client chose is NOT in the key (a spray of names
+// would make a row each, fill the table and push other callers' rows out); it
+// is returned as who, a stand-in the row keeps to tell whether a definite answer
+// is about the child that is failing. args has consumed the handle.
+func callWindowKey(proc uint32, fh []byte, args *xdr.Decoder) (key string, who uint64) {
+	key = fhWindowKey(fh) + "\x00proc:" + strconv.FormatUint(uint64(proc), 10)
 	switch proc {
 	case procLookup, procCreate, procMkdir, procSymlink, procMknod, procRemove, procRmdir, procRename:
 		if name, err := args.Opaque(); err == nil {
-			key += "\x00name:" + string(name)
+			who = whoOf(string(name))
 		}
 	}
-	return key
+	return key, who
 }
 
 // fhArg decodes a leading fhandle3 and resolves it.
