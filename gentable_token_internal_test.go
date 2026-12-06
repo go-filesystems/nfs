@@ -8,9 +8,9 @@ func tokTable() *genTable {
 	return g
 }
 
-// A call with a token that is not the export's binding reads its own base and
-// never an entry of the current binding.
-func TestGenTableStaleTokenReadsItsOwnBase(t *testing.T) {
+// A call with a token that is not the export's binding reads a value that
+// never repeats: not an entry of the current binding, not any base.
+func TestGenTableStaleTokenReadsNothingStable(t *testing.T) {
 	g := tokTable()
 	tokA := g.bind(1, newPlain())
 	tokB := g.bind(1, newPlain())
@@ -26,8 +26,11 @@ func TestGenTableStaleTokenReadsItsOwnBase(t *testing.T) {
 	if stale == cur {
 		t.Fatal("a stale token read the entry of the current binding")
 	}
-	if want := g.base(1, g.ex[1], tokA); stale != want {
-		t.Fatalf("stale token read %x, want its own base %x", stale, want)
+	if stale == g.base(1, g.ex[1], tokA) || stale == g.get(1, tokA, "/a") {
+		t.Fatal("a stale token read a stable value")
+	}
+	if g.current(1, tokA) || !g.current(1, tokB) {
+		t.Fatal("current: superseded token accepted or current token refused")
 	}
 }
 
@@ -37,8 +40,13 @@ func TestGenTableUnknownExportReadsBase(t *testing.T) {
 	if got, want := g.get(5, 0, "/p"), g.base(5, nil, 0); got != want {
 		t.Fatalf("get %x, want base %x", got, want)
 	}
-	if got, want := g.get(5, 9, "/p"), g.base(5, nil, 9); got != want {
-		t.Fatalf("get with a token %x, want base %x", got, want)
+	// A token for an export with no table (pruned, or never bound) is not
+	// current: it reads nothing stable.
+	if g.current(5, 9) || !g.current(5, 0) {
+		t.Fatal("current: a token without a table accepted, or token zero refused")
+	}
+	if a, b := g.get(5, 9, "/p"), g.get(5, 9, "/p"); a == b || a == g.base(5, nil, 9) {
+		t.Fatalf("get with a token and no table read a stable value %x %x", a, b)
 	}
 	if len(g.ex) != 0 {
 		t.Fatal("a read allocated a table")

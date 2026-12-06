@@ -1,6 +1,7 @@
 package nfs
 
 import (
+	"errors"
 	"math"
 	"os"
 	"time"
@@ -758,11 +759,18 @@ func (s *Server) procRename(c *rpc.Call) rpc.Status {
 		// client retries (or, past the window, gets the I/O error).
 		return renameFail(movedSt, fromBefore, toBefore, StatusOK, toBeforeSt)
 	}
+	// The identity of the moved object carries the server generation unless the
+	// driver gives one for this very object: an Identifier that answers
+	// ErrUnsupported falls back to the generation table (see objectOf).
+	usesGens := true
+	if id, ok := fromE.fs.(Identifier); ok {
+		_, _, ierr := id.Identity(fromFull)
+		usesGens = errors.Is(ierr, errors.ErrUnsupported)
+	}
 	if err := fromE.fs.Rename(fromFull, toFull); err != nil {
 		return renameFail(statusFor(err, StatusIO), fromBefore, toBefore, StatusOK, toBeforeSt)
 	}
-	_, hasIdent := fromE.fs.(Identifier)
-	s.handles.rename(fromE.id, fromE.tok, fromFull, toFull, movedSt == StatusOK && moved.ftype == ftypeDir, moved.obj, true, !hasIdent)
+	s.handles.rename(fromE.id, fromE.tok, fromFull, toFull, movedSt == StatusOK && moved.ftype == ftypeDir, moved.obj, true, usesGens)
 	fromAfter, fromAfterSt := s.attrFor(fromE, fromDir)
 	toAfter, toAfterSt := s.attrFor(toE, toDir)
 	c.Res.Uint32(uint32(StatusOK))

@@ -122,7 +122,9 @@
 // restart keeps only the handles of [Identifier] drivers and of export roots.
 // Published over a different filesystem value, an export id of a shared state
 // answers STALE below its root: each binding of an export carries a token, and
-// a handle minted under an earlier one never resolves under the current one.
+// a Server whose binding is no longer current (replaced by another filesystem
+// value, even by a Server that never serves, or pruned) answers STALE to every
+// handle it decodes, the root included, and records nothing.
 // A RENAME never lets a handle name another object (the renaming Server keeps
 // it, the next Server answers STALE). The state owns the filesystem lock all
 // its Servers share, so a filesystem operation and its table update are one

@@ -41,10 +41,11 @@ const maxGens = 1 << 18
 //
 // Every Server that uses a table holds, per export, the token it got from
 // [genTable.bind]; the table honours a call only while that token is the one
-// of the export's current binding. A Server whose export was re-bound to
-// another filesystem (the next Server, built while this one still serves)
-// reads a generation no other Server computes, and its changes are not
-// recorded: what it mints can never resolve on the filesystem that replaced it.
+// of the export's current binding. A Server whose binding is no longer current
+// (the export was re-bound to another filesystem, or pruned) has no history to
+// read or to extend: [Server.objectOf] answers STALE for everything it decodes,
+// the root included, and [genTable.get] draws a value that never repeats, so
+// "no longer current" can never be served as a fixed generation.
 type genTable struct {
 	mu     sync.Mutex
 	salt   uint64
@@ -114,19 +115,39 @@ func (t *genTable) fresh() uint64 {
 	return (t.salt + t.seq) &^ genTop
 }
 
+// current reports whether tok is the current binding of the export: not
+// superseded by a bind to another filesystem, not pruned. Token zero is a table
+// never bound, current while no table exists for it.
+func (t *genTable) current(export, tok uint64) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.currentLocked(export, tok)
+}
+
+func (t *genTable) currentLocked(export, tok uint64) bool {
+	x := t.ex[export]
+	if x == nil {
+		return tok == 0
+	}
+	return x.tok == tok
+}
+
 // get returns the generation of a path, as it goes into an object id. It never
 // stores anything.
 func (t *genTable) get(export, tok uint64, path string) uint64 {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if !t.currentLocked(export, tok) {
+		// Not the binding of this caller (superseded or pruned): there is no
+		// history to read, and a stable value would match what the caller minted
+		// before a change it can no longer record. A draw that never repeats
+		// matches nothing. [Server.objectOf] refuses such a caller before it
+		// gets here; this is the second line.
+		return t.fresh()
+	}
 	x := t.ex[export]
 	if x == nil {
 		return t.base(export, nil, tok)
-	}
-	if x.tok != tok {
-		// Not the binding of this caller: no entry is its own, and the base it
-		// reads is the one of its own token, which no current Server computes.
-		return t.base(export, x, tok)
 	}
 	if v, ok := x.m[path]; ok {
 		return v

@@ -60,6 +60,8 @@ type HandleState struct {
 // filesystem of every export id it ever saw. Call it with the Server that
 // holds the exports to keep (after its [Server.Export] calls); an id published
 // again later is bound afresh, so what any Server minted for it before is STALE.
+// A Server still serving a dropped export is no longer current: it answers
+// STALE to every handle, the root included, and never reads a fresh epoch.
 func (st *HandleState) Prune(s *Server) int {
 	if st == nil || s == nil {
 		return 0

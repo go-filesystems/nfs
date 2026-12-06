@@ -216,8 +216,10 @@ is documented rather than merely implemented. A handle is 60 bytes:
   counter, per-path generations) over, so a handle below the root survives and
   a path removed then created again still answers `STALE`. An export id
   published over another filesystem value answers `STALE` below its root: each
-  export binding carries a token, and a handle minted for an earlier value
-  never resolves on the current one, even if its Server still serves. A RENAME
+  export binding carries a token, and a Server whose binding is no longer
+  current (replaced by another filesystem value, even by a Server that never
+  serves, or pruned) answers `STALE` to every handle, the root included, until
+  it is stopped; stop it before the next one is built. A RENAME
   never lets a handle name another object: it keeps working on the Server that
   renamed and answers `STALE` on the next one. The state also owns the
   filesystem lock, shared by every Server using it, so a filesystem operation

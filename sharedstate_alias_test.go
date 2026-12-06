@@ -100,11 +100,13 @@ func TestSec67HandleMintedDuringOverlapAliasesOtherFilesystem(t *testing.T) {
 			}
 			// A still serves the OLD filesystem: its client looks the name up again.
 			during, s := a.lookup(rootA, "hello.txt")
-			if s != nfs.StatusOK {
-				t.Fatalf("LOOKUP on A during overlap: %v", s)
+			// A is no longer the binding of the export: it answers STALE to
+			// every handle, the root included, so nothing it mints can alias.
+			if s != nfs.StatusStale {
+				t.Fatalf("LOOKUP on A during overlap = %v, want STALE", s)
 			}
-			if got := a.readAll(during, 64); !bytes.Equal(got, []byte("hello, nfs\n")) {
-				t.Fatalf("A does not serve the old filesystem: %q", got)
+			if _, _, s := a.read(before, 0, 64); s != nfs.StatusStale {
+				t.Errorf("READ on A during overlap = %v, want STALE", s)
 			}
 			got, _, s := b.read(during, 0, 64)
 			t.Logf("B: READ(handle minted by A for the OLD filesystem) = %v %q", s, got)

@@ -12,9 +12,16 @@
   handle on the Server that renamed it and answers STALE (never another
   object) on the next one; the state also carries the filesystem lock, so two
   Servers never interleave a filesystem operation and its table update.
-  A handle minted for an earlier filesystem value never resolves on the
-  current one (each export binding carries a token). `HandleState.Prune`
-  releases the entries of exports no Server serves any more.
+  Each export binding carries a token. A Server whose binding is no longer
+  current, because another Server published the export id over a different
+  filesystem value (even one that never serves) or because `HandleState.Prune`
+  dropped the export, answers `STALE` to every handle it decodes, the export
+  root included, and records nothing: its clients look everything up again
+  (and fail until it is replaced). It never falls back to a fixed generation.
+  `HandleState.Prune` releases the entries of exports the given Server does
+  not publish; a live Server of another export set is then STALE too.
+- A RENAME on a driver whose `Identifier` answers `ErrUnsupported` now keeps
+  the moved object's handle valid on the Server that renamed it.
 - Documentation: the `SetHandleKey` comment and the package documentation
   agreed neither with each other nor with the code; they now say that the key
   alone keeps the export roots and the handles of `Identifier` drivers.
