@@ -215,8 +215,15 @@ is documented rather than merely implemented. A handle is 60 bytes:
   through `Server.SetHandleState`: it carries the generation table (salt,
   counter, per-path generations) over, so a handle below the root survives and
   a path removed then created again still answers `STALE`. An export id
-  published over another filesystem value answers `STALE` below its root. It
-  lives in the process: a restart keeps only roots and `Identifier` drivers.
+  published over another filesystem value answers `STALE` below its root: each
+  export binding carries a token, and a handle minted for an earlier value
+  never resolves on the current one, even if its Server still serves. A RENAME
+  never lets a handle name another object: it keeps working on the Server that
+  renamed and answers `STALE` on the next one. The state also owns the
+  filesystem lock, shared by every Server using it, so a filesystem operation
+  and its table update are one step. `HandleState.Prune(s)` releases the
+  entries of exports the Server no longer serves. It lives in the process: a
+  restart keeps only roots and `Identifier` drivers.
 - **The handle table is bounded, with LRU eviction.** It holds at most 2²⁰
   paths; past that the least recently used entry is dropped, so a client
   walking a huge tree cannot make the server refuse every new path for ever.

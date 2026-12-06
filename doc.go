@@ -121,7 +121,14 @@
 // fixed identity and survives either way. No state outlives the process: a
 // restart keeps only the handles of [Identifier] drivers and of export roots.
 // Published over a different filesystem value, an export id of a shared state
-// answers STALE below its root.
+// answers STALE below its root: each binding of an export carries a token, and
+// a handle minted under an earlier one never resolves under the current one.
+// A RENAME never lets a handle name another object (the renaming Server keeps
+// it, the next Server answers STALE). The state owns the filesystem lock all
+// its Servers share, so a filesystem operation and its table update are one
+// step, and [HandleState.Prune] releases the entries of exports no Server
+// serves. v0.17.0 to v0.18.2 kept only roots and [Identifier] drivers across a
+// Server swap although this text promised more (STALE, fail closed).
 // A change made behind the Server's back, through another protocol or the host,
 // is seen only through the birth time or an [Identifier].
 //
