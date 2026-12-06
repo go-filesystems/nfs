@@ -485,6 +485,7 @@ func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj 
 			m.en.hasCur = true
 		}
 	}
+	defer finish()
 	if !dir {
 		for _, el := range slices.Clone(s.byPath[handleKey{export, to}]) {
 			s.unlink(el)
@@ -496,7 +497,6 @@ func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj 
 				s.unlink(el)
 			}
 		}
-		finish()
 		return
 	}
 	for el := s.lru.Front(); el != nil; {
@@ -513,7 +513,6 @@ func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj 
 		}
 		el = next
 	}
-	finish()
 }
 
 // within reports whether p is dir or lies below it.
