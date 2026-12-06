@@ -241,6 +241,26 @@ type handleStore struct {
 type handleEntry struct {
 	id handleID
 	k  handleKey
+	// cur is the identity the object has NOW, once a RENAME on this Server gave
+	// its path another server generation: the handle keeps the identity it was
+	// minted with, and cur is what the path must show for it to still be valid.
+	cur    objID
+	hasCur bool
+}
+
+// obj is the identity the object must show now.
+func (en *handleEntry) obj() objID {
+	if en.hasCur {
+		return en.cur
+	}
+	return objID(en.id[pathIDSize:])
+}
+
+// shifted returns o with the generation half moved from gOld to gNew.
+func shifted(o objID, gOld, gNew uint64) objID {
+	g := binary.BigEndian.Uint64(o[8:]) ^ gOld ^ gNew
+	binary.BigEndian.PutUint64(o[8:], g)
+	return o
 }
 
 // newHandleStore seeds a store from the system CSPRNG.
@@ -422,22 +442,39 @@ func (s *handleStore) Handle(export uint64, path string, obj objID) []byte {
 // [genTable.move]), so the moved object's own handle still matches and a dead
 // one still does not. Descendants of a moved directory move with it; the
 // identity compare in attrOf is what refuses the dead ones.
-func (s *handleStore) rename(export uint64, from, to string, dir bool, obj objID, haveObj bool) {
+//
+// tok is the Server's binding of the export in the generation table. track says
+// the identity of an object carries the server generation (the driver gives no
+// [Identifier]): the generation of a path changes with the RENAME, and every
+// row that moved records the identity its object has at the new path, so that
+// on THIS Server its handles still match. A Server with no rows (the next one
+// sharing the state) compares the identity a handle was minted with against the
+// new generation and refuses it: fail closed.
+func (s *handleStore) rename(export, tok uint64, from, to string, dir bool, obj objID, haveObj, track bool) {
 	if from == to {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.gens.move(export, from, to, dir)
+	type moved struct {
+		en   *handleEntry
+		from string
+		to   string
+		gOld uint64
+	}
+	var mv []moved
 	move := func(el *list.Element, newPath string) {
 		en := el.Value.(*handleEntry)
+		if track {
+			mv = append(mv, moved{en, en.k.path, newPath, s.gens.get(export, tok, en.k.path)})
+		}
 		s.dropPath(en.k, el)
 		en.k.path = newPath
 		s.byPath[en.k] = append(s.byPath[en.k], el)
 	}
 	// own reports whether a row at from names the moved object itself.
 	own := func(el *list.Element) bool {
-		return haveObj && objID(el.Value.(*handleEntry).id[pathIDSize:]) == obj
+		return haveObj && el.Value.(*handleEntry).obj() == obj
 	}
 	if !dir {
 		for _, el := range slices.Clone(s.byPath[handleKey{export, to}]) {
@@ -450,21 +487,26 @@ func (s *handleStore) rename(export uint64, from, to string, dir bool, obj objID
 				s.unlink(el)
 			}
 		}
-		return
-	}
-	for el := s.lru.Front(); el != nil; {
-		next := el.Next()
-		en := el.Value.(*handleEntry)
-		switch {
-		case en.k.export != export:
-		case within(en.k.path, to):
-			s.unlink(el)
-		case en.k.path == from && !own(el):
-			s.unlink(el)
-		case within(en.k.path, from):
-			move(el, to+en.k.path[len(from):])
+	} else {
+		for el := s.lru.Front(); el != nil; {
+			next := el.Next()
+			en := el.Value.(*handleEntry)
+			switch {
+			case en.k.export != export:
+			case within(en.k.path, to):
+				s.unlink(el)
+			case en.k.path == from && !own(el):
+				s.unlink(el)
+			case within(en.k.path, from):
+				move(el, to+en.k.path[len(from):])
+			}
+			el = next
 		}
-		el = next
+	}
+	s.gens.move(export, tok, from, to, dir)
+	for _, m := range mv {
+		m.en.cur = shifted(m.en.obj(), m.gOld, s.gens.get(export, tok, m.to))
+		m.en.hasCur = true
 	}
 }
 
@@ -518,7 +560,13 @@ func (s *handleStore) Resolve(h []byte) (k handleKey, obj objID, stale bool, ok 
 		return handleKey{export: export}, obj, true, false
 	}
 	s.lru.MoveToFront(el)
-	return el.Value.(*handleEntry).k, obj, false, true
+	en := el.Value.(*handleEntry)
+	if en.hasCur {
+		// The path took another generation in a RENAME this Server did: what the
+		// object shows now is not what the handle was minted with.
+		obj = en.cur
+	}
+	return en.k, obj, false, true
 }
 
 // idOf extracts the table id of a handle Resolve has authenticated.

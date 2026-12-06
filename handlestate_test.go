@@ -65,7 +65,7 @@ func TestSharedStateCarriesABelowRootHandleAndItsHistory(t *testing.T) {
 		t.Fatal(s1, s2)
 	}
 	h := a.handles.Handle(ea.id, "/a/f", f.obj)
-	a.handles.gens.forget(ea.id, "/a/g") // A changed /a/g
+	a.handles.gens.forget(ea.id, ea.tok, "/a/g") // A changed /a/g
 	g1, _ := a.attrFor(ea, "/a/g")
 	if g1.obj == g0.obj {
 		t.Fatal("a change did not move the generation")
@@ -95,8 +95,8 @@ func TestSharedStateDoesNotAliasAfterDeleteAndCreate(t *testing.T) {
 	st, fsys := newState(t), newPlain()
 	a, ea := shared(t, st, fsys)
 	old, _ := a.attrFor(ea, "/a/f")
-	a.handles.gens.forget(ea.id, "/a/f") // REMOVE
-	a.handles.gens.forget(ea.id, "/a/f") // CREATE
+	a.handles.gens.forget(ea.id, ea.tok, "/a/f") // REMOVE
+	a.handles.gens.forget(ea.id, ea.tok, "/a/f") // CREATE
 	fresh, _ := a.attrFor(ea, "/a/f")
 
 	b, eb := shared(t, st, fsys)
@@ -108,7 +108,7 @@ func TestSharedStateDoesNotAliasAfterDeleteAndCreate(t *testing.T) {
 	}
 	seen := map[objID]bool{old.obj: true, fresh.obj: true}
 	for range 3 {
-		b.handles.gens.forget(eb.id, "/a/f")
+		b.handles.gens.forget(eb.id, eb.tok, "/a/f")
 		o, _ := b.attrFor(eb, "/a/f")
 		if seen[o.obj] {
 			t.Fatal("the sequence restarted: a generation repeated across Servers")
@@ -167,7 +167,7 @@ func TestSharedStateFloodStalesOnlyItsExport(t *testing.T) {
 	own, _ := s1.attrFor(eb, "/a/f")
 	s2, ea2, eb2 := build()
 	for i := range 500 { // the flood happens on the NEXT Server, same table
-		s2.handles.gens.forget(eb2.id, "/x"+strconv.Itoa(i))
+		s2.handles.gens.forget(eb2.id, eb2.tok, "/x"+strconv.Itoa(i))
 	}
 	if _, stt := s2.attrOf(ea2, "/a/f", keep.obj); stt != StatusOK {
 		t.Fatalf("the other export's handle = %v, want OK", stt)
@@ -240,7 +240,7 @@ func TestSharedStateIsRaceFree(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := range 300 {
-				s.handles.gens.forget(e.id, "/p"+strconv.Itoa(i*1000+j))
+				s.handles.gens.forget(e.id, e.tok, "/p"+strconv.Itoa(i*1000+j))
 				s.attrFor(e, "/a/f")
 				if j%100 == 0 {
 					st.gens.bind(e.id, fsys)

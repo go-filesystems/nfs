@@ -40,7 +40,10 @@ var (
 
 // export is one exported filesystem.
 type export struct {
-	id   uint64
+	id uint64
+	// tok is the binding of the export in the generation table (see
+	// [genTable.bind]); a Server whose binding was replaced is cut off.
+	tok  uint64
 	path string
 	fs   filesystem.Filesystem
 	// open is the driver's random-access capability, or nil when it has none.
@@ -275,7 +278,7 @@ func (s *Server) Export(path string, fsys filesystem.Filesystem, opts ...ExportO
 		// that happens, and refused if it ever does.
 		return ErrExportExists
 	}
-	s.handles.gens.bind(e.id, e.fs)
+	e.tok = s.handles.gens.bind(e.id, e.fs)
 	s.byPath[path] = e
 	s.byID[e.id] = e
 	return nil
@@ -324,7 +327,9 @@ func (s *Server) SetHandleKey(key []byte) error {
 // SetHandleState makes this server mint and accept file handles under the key
 // of st and keep its generation table in st, so that the next Server given the
 // same st honours the handles of this one below the export roots too, with the
-// history of every change this one made (see [HandleState]).
+// history of every change this one made (see [HandleState]). The Servers of one
+// state share one filesystem lock; a Server whose export id the next one binds
+// to a different filesystem value is cut off below the root (STALE).
 //
 // Without it, [Server.SetHandleKey] alone keeps only the handles that do not
 // depend on a generation of the Server: those of the export roots and of
@@ -349,6 +354,9 @@ func (s *Server) SetHandleState(st *HandleState) error {
 		return ErrServing
 	}
 	s.rekey(newHandleStoreShared(st, s.handles.epoch))
+	// One filesystem lock for every Server of the state: the operation and the
+	// update of the shared table that records it are one step.
+	s.fsmu = st.fsmu
 	return nil
 }
 
@@ -359,7 +367,7 @@ func (s *Server) rekey(h *handleStore) {
 	for _, e := range s.byPath {
 		e.id = h.exportID(e.path, e.ident)
 		s.byID[e.id] = e
-		h.gens.bind(e.id, e.fs)
+		e.tok = h.gens.bind(e.id, e.fs)
 	}
 }
 

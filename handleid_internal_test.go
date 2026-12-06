@@ -75,7 +75,7 @@ func TestResolveOutcomes(t *testing.T) {
 func TestRenameOntoItselfKeepsHandles(t *testing.T) {
 	s := idTestStore(t)
 	h := s.Handle(1, "/a", mkObjID(5, 1))
-	s.rename(1, "/a", "/a", false, mkObjID(5, 1), true)
+	s.rename(1, 0, "/a", "/a", false, mkObjID(5, 1), true, false)
 	if k, _, stale, ok := s.Resolve(h); !ok || stale || k.path != "/a" {
 		t.Fatalf("Resolve after a rename onto itself = (%v, stale=%v, ok=%v)", k, stale, ok)
 	}
@@ -87,7 +87,7 @@ func TestRenameOfAFileLeavesPathsBelowItAlone(t *testing.T) {
 	s := idTestStore(t)
 	f := s.Handle(1, "/f", mkObjID(5, 1))
 	below := s.Handle(1, "/f/x", mkObjID(6, 1))
-	s.rename(1, "/f", "/g", false, mkObjID(5, 1), true)
+	s.rename(1, 0, "/f", "/g", false, mkObjID(5, 1), true, false)
 	if k, _, _, ok := s.Resolve(f); !ok || k.path != "/g" {
 		t.Fatalf("the renamed file's handle names %q (ok=%v), want /g", k.path, ok)
 	}
@@ -97,7 +97,7 @@ func TestRenameOfAFileLeavesPathsBelowItAlone(t *testing.T) {
 	// A directory does take it along.
 	d := s.Handle(1, "/d", mkObjID(7, 1))
 	in := s.Handle(1, "/d/y", mkObjID(8, 1))
-	s.rename(1, "/d", "/e", true, mkObjID(7, 1), true)
+	s.rename(1, 0, "/d", "/e", true, mkObjID(7, 1), true, false)
 	if k, _, _, ok := s.Resolve(d); !ok || k.path != "/e" {
 		t.Fatalf("the renamed directory's handle names %q, want /e", k.path)
 	}
@@ -124,7 +124,7 @@ func TestRenameMovesOnlyTheObjectItself(t *testing.T) {
 				lh = s.Handle(1, "/f", live)
 				dh = s.Handle(1, "/f", dead)
 			}
-			s.rename(1, "/f", "/g", dir, live, true)
+			s.rename(1, 0, "/f", "/g", dir, live, true, false)
 			if k, _, _, ok := s.Resolve(lh); !ok || k.path != "/g" {
 				t.Fatalf("%s dir=%v: the live handle names %q (ok=%v), want /g", order, dir, k.path, ok)
 			}
@@ -132,7 +132,7 @@ func TestRenameMovesOnlyTheObjectItself(t *testing.T) {
 				t.Fatalf("%s dir=%v: the dead handle still resolves to %q (stale=%v, ok=%v)", order, dir, k.path, stale, ok)
 			}
 			// Without the object (its Stat failed) nothing is carried at all.
-			s.rename(1, "/g", "/h", dir, objID{}, false)
+			s.rename(1, 0, "/g", "/h", dir, objID{}, false, false)
 			if _, _, stale, ok := s.Resolve(lh); ok || !stale {
 				t.Fatalf("%s dir=%v: a rename of an unknown object kept a handle (stale=%v, ok=%v)", order, dir, stale, ok)
 			}
@@ -146,16 +146,16 @@ func TestRenameMovesOnlyTheObjectItself(t *testing.T) {
 func TestGenTableReadsStoreNothing(t *testing.T) {
 	s := idTestStore(t)
 	g := s.gens
-	first := g.get(1, "/a")
+	first := g.get(1, 0, "/a")
 	for i := range 100000 {
-		if g.get(1, "/d/"+strconv.Itoa(i)) != first {
+		if g.get(1, 0, "/d/"+strconv.Itoa(i)) != first {
 			t.Fatal("an unchanged path left the export's base")
 		}
 	}
 	if len(g.ex) != 0 {
 		t.Fatal("a read allocated a table")
 	}
-	if g.get(2, "/a") == first {
+	if g.get(2, 0, "/a") == first {
 		t.Fatal("two exports share a base")
 	}
 }
@@ -166,35 +166,39 @@ func TestGenTableReadsStoreNothing(t *testing.T) {
 func TestGenTableMutationsAreAliasSafe(t *testing.T) {
 	s := idTestStore(t)
 	g := s.gens
-	base := g.get(1, "/a")
-	g.forget(1, "/a")
-	a := g.get(1, "/a")
+	base := g.get(1, 0, "/a")
+	g.forget(1, 0, "/a")
+	a := g.get(1, 0, "/a")
 	if a == base || a&genTop != 0 {
 		t.Fatal("a mutated path did not draw a fresh value")
 	}
-	g.forget(1, "/a")
-	if g.get(1, "/a") == a {
+	g.forget(1, 0, "/a")
+	if g.get(1, 0, "/a") == a {
 		t.Fatal("a second mutation drew the same value")
 	}
 	// A file keeps its value through a RENAME onto another path; the old name starts over.
-	g.forget(1, "/m")
-	m := g.get(1, "/m")
-	g.move(1, "/m", "/n", false)
-	if g.get(1, "/n") != m || g.get(1, "/m") == m {
+	g.forget(1, 0, "/m")
+	m := g.get(1, 0, "/m")
+	g.move(1, 0, "/m", "/n", false)
+	if g.get(1, 0, "/n") != m || g.get(1, 0, "/m") == m {
 		t.Fatal("the moved file lost its value or the vacated path kept it")
 	}
-	// A mover that holds the base moves it onto a path that held another value.
-	g.forget(1, "/victim")
-	g.move(1, "/plain", "/victim", false)
-	if g.get(1, "/victim") != base || g.get(1, "/plain") == base {
-		t.Fatal("the plain mover did not arrive with the base, or left it behind")
+	// A mover that holds the base does NOT arrive with it: another object that
+	// never changed carries the base, and an earlier handle of the destination
+	// must not match it. It arrives with a value nothing has had there.
+	g.forget(1, 0, "/victim")
+	before := g.get(1, 0, "/victim")
+	g.move(1, 0, "/plain", "/victim", false)
+	at, left := g.get(1, 0, "/victim"), g.get(1, 0, "/plain")
+	if at == base || at == before || left == base || left == at {
+		t.Fatal("the plain mover arrived with the base or an old value, or left the base behind")
 	}
 	// A directory takes the stored paths below it; the target's subtree is replaced.
-	g.forget(1, "/d1/x")
-	g.forget(1, "/d2/y")
-	x, y := g.get(1, "/d1/x"), g.get(1, "/d2/y")
-	g.move(1, "/d1", "/d2", true)
-	if g.get(1, "/d2/x") != x || g.get(1, "/d2/y") == y || g.get(1, "/d1/x") == x {
+	g.forget(1, 0, "/d1/x")
+	g.forget(1, 0, "/d2/y")
+	x, y := g.get(1, 0, "/d1/x"), g.get(1, 0, "/d2/y")
+	g.move(1, 0, "/d1", "/d2", true)
+	if g.get(1, 0, "/d2/x") != x || g.get(1, 0, "/d2/y") == y || g.get(1, 0, "/d1/x") == x {
 		t.Fatal("a directory rename did not carry its subtree and replace the target's")
 	}
 }
@@ -205,17 +209,17 @@ func TestGenTableDirRenameWorkIsTheSubtree(t *testing.T) {
 	s := idTestStore(t)
 	g := s.gens
 	for i := range 5000 {
-		g.forget(1, "/other/"+strconv.Itoa(i))
+		g.forget(1, 0, "/other/"+strconv.Itoa(i))
 	}
 	for i := range 3 {
-		g.forget(1, "/d/"+strconv.Itoa(i))
+		g.forget(1, 0, "/d/"+strconv.Itoa(i))
 	}
 	before := g.visited
-	g.move(1, "/d", "/e", true)
+	g.move(1, 0, "/d", "/e", true)
 	if got := g.visited - before; got != 3 {
 		t.Fatalf("a rename of a 3-entry directory looked at %d entries, want 3", got)
 	}
-	if g.get(1, "/e/2") == g.get(1, "/d/2") {
+	if g.get(1, 0, "/e/2") == g.get(1, 0, "/d/2") {
 		t.Fatal("the subtree did not move")
 	}
 }
@@ -226,32 +230,32 @@ func TestGenTableBoundFailsTheExportClosed(t *testing.T) {
 	s := idTestStore(t)
 	g := s.gens
 	g.max = 8
-	g.forget(2, "/keep")
-	keep := g.get(2, "/keep")
+	g.forget(2, 0, "/keep")
+	keep := g.get(2, 0, "/keep")
 	var firsts [8]uint64
 	for i := range 8 {
 		p := "/p" + strconv.Itoa(i)
-		g.forget(1, p)
-		firsts[i] = g.get(1, p)
+		g.forget(1, 0, p)
+		firsts[i] = g.get(1, 0, p)
 	}
-	untouched := g.get(1, "/never")
-	g.forget(1, "/extra")
+	untouched := g.get(1, 0, "/never")
+	g.forget(1, 0, "/extra")
 	for i := range 8 {
-		if g.get(1, "/p"+strconv.Itoa(i)) == firsts[i] {
+		if g.get(1, 0, "/p"+strconv.Itoa(i)) == firsts[i] {
 			t.Fatalf("/p%d kept its generation across the bound", i)
 		}
 	}
-	if g.get(1, "/never") == untouched {
+	if g.get(1, 0, "/never") == untouched {
 		t.Fatal("the export's base did not move at the bound")
 	}
-	if g.get(2, "/keep") != keep {
+	if g.get(2, 0, "/keep") != keep {
 		t.Fatal("another export's generation moved")
 	}
 	// A rename at the bound fails closed too, and leaves the table well formed.
 	for i := range 8 {
-		g.forget(1, "/q"+strconv.Itoa(i))
+		g.forget(1, 0, "/q"+strconv.Itoa(i))
 	}
-	g.move(1, "/q0", "/q9", false)
+	g.move(1, 0, "/q0", "/q9", false)
 	if len(g.ex[1].m) > g.max {
 		t.Fatal("the table outgrew its bound")
 	}
@@ -264,7 +268,7 @@ func TestLearnAgainAfterTheObjectMoved(t *testing.T) {
 	s := idTestStore(t)
 	obj := mkObjID(5, 1)
 	h := s.Handle(1, "/a", obj)
-	s.rename(1, "/a", "/b", false, obj, true)
+	s.rename(1, 0, "/a", "/b", false, obj, true, false)
 	if k, _, _, ok := s.Resolve(h); !ok || k.path != "/b" {
 		t.Fatalf("after the rename the handle names %q (ok=%v), want /b", k.path, ok)
 	}
@@ -282,7 +286,7 @@ func TestRenameOfADirectoryDropsRowsBelowItsDestination(t *testing.T) {
 	s := idTestStore(t)
 	old := s.Handle(1, "/e/x", mkObjID(9, 1))
 	s.Handle(1, "/d", mkObjID(7, 1))
-	s.rename(1, "/d", "/e", true, mkObjID(7, 1), true)
+	s.rename(1, 0, "/d", "/e", true, mkObjID(7, 1), true, false)
 	if _, _, stale, ok := s.Resolve(old); ok || !stale {
 		t.Fatalf("a row below the destination survived (stale=%v, ok=%v)", stale, ok)
 	}
@@ -336,13 +340,15 @@ func TestObjectOfMixesTheBirthTime(t *testing.T) {
 func TestGenTableRenameOfAFileLeavesPathsBelowItAlone(t *testing.T) {
 	s := idTestStore(t)
 	g := s.gens
-	below := g.get(1, "/f/x")
-	f := g.get(1, "/f")
-	g.move(1, "/f", "/g", false)
-	if got := g.get(1, "/g"); got != f {
-		t.Fatalf("the file's generation did not follow it: %x, want %x", got, f)
+	below := g.get(1, 0, "/f/x")
+	f := g.get(1, 0, "/f")
+	g.move(1, 0, "/f", "/g", false)
+	// The file held the base: it arrives with a value of its own (the rows of
+	// the handle table carry its handles), never the base another file has.
+	if got := g.get(1, 0, "/g"); got == f || got == g.get(1, 0, "/never") {
+		t.Fatalf("the moved file arrived with the base: %x", got)
 	}
-	if got := g.get(1, "/f/x"); got != below {
+	if got := g.get(1, 0, "/f/x"); got != below {
 		t.Fatal("a rename of a file moved a path below it")
 	}
 }

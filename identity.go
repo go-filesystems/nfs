@@ -143,7 +143,7 @@ func (s *Server) objectOf(e *export, path string, ino uint64, ft filesystem.File
 	if path == "/" {
 		return mkObjID(ino, 0), StatusOK
 	}
-	g := s.handles.gens.get(e.id, path)
+	g := s.handles.gens.get(e.id, e.tok, path)
 	// A Times that failed is refused by attrFor, never reaching here, so the
 	// birth time is either always mixed in for this driver or never.
 	if haveFT {

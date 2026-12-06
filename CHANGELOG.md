@@ -8,6 +8,13 @@
   survives the replacement of a Server, with the history of every change the
   old one made. An export id published over a different filesystem value than
   the state last saw for it answers STALE below its root.
+- The state is safe across a RENAME on any driver: a renamed object keeps its
+  handle on the Server that renamed it and answers STALE (never another
+  object) on the next one; the state also carries the filesystem lock, so two
+  Servers never interleave a filesystem operation and its table update.
+  A handle minted for an earlier filesystem value never resolves on the
+  current one (each export binding carries a token). `HandleState.Prune`
+  releases the entries of exports no Server serves any more.
 - Documentation: the `SetHandleKey` comment and the package documentation
   agreed neither with each other nor with the code; they now say that the key
   alone keeps the export roots and the handles of `Identifier` drivers.
