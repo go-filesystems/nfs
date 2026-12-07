@@ -43,15 +43,11 @@ func (s *Server) unlockFSIO(c *rpc.Call) {
 // releasing wraps a procedure so that a panic out of it releases the locks the
 // call still holds. It does not recover: the panic goes on to the rpc layer,
 // which answers SYSTEM_ERR with the original stack, and only the lock is put
-// back on the way. The normal path is untouched; a procedure that returns
-// releases its own locks.
+// back on the way. A procedure that returns has released its own locks, so
+// the record is empty and nothing is done.
 func (s *Server) releasing(p rpc.Proc) rpc.Proc {
 	return func(c *rpc.Call) rpc.Status {
-		returned := false
 		defer func() {
-			if returned {
-				return
-			}
 			if c.Held&heldFS != 0 {
 				s.unlockFS(c)
 			}
@@ -59,8 +55,6 @@ func (s *Server) releasing(p rpc.Proc) rpc.Proc {
 				s.unlockFSIO(c)
 			}
 		}()
-		st := p(c)
-		returned = true
-		return st
+		return p(c)
 	}
 }
