@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,6 +260,12 @@ func TestServerWideBoundHoldsAcrossConnections(t *testing.T) {
 	s := &Server{MaxInFlight: 8, MaxInFlightTotal: 2}
 	addr := rangedServer(t, s, map[uint32]Proc{1: g.proc},
 		map[uint32]func(xdr.Decoder) (inflight.Span, bool){1: spanOf(false)})
+	// A failure below must not leave procedures at the gate: the server's
+	// Close, a cleanup registered before this one, waits for them, and the
+	// failure would read as a suite that never answers.
+	var once sync.Once
+	open := func() { once.Do(func() { close(g.release) }) }
+	t.Cleanup(open)
 	a, b := dialRPC(t, addr), dialRPC(t, addr)
 	a.send(1, 1, spanArgs(0, 0, 8))
 	a.send(2, 1, spanArgs(0, 0, 8))
@@ -270,7 +277,7 @@ func TestServerWideBoundHoldsAcrossConnections(t *testing.T) {
 	if x := waitStart(t, g); x != 3 {
 		t.Fatalf("started %d, want 3", x)
 	}
-	close(g.release)
+	open()
 }
 
 func TestSlowCallIsNotAnIdleConnection(t *testing.T) {
