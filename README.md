@@ -258,9 +258,11 @@ record is read and returns when its reply is written, so an idle connection
 holds nothing and a client that never reads its replies keeps its calls
 counted (close it: `IdleTimeout`). That ceiling counts calls; the bytes their
 records hold have a budget of their own, `MaxRecordBytes` (160 MiB: 128 WRITEs
-of 1 MiB and a quarter to spare), charged as a record's buffer grows and
-credited when its call has run. A record that finds no room waits unread, and
-is dropped at `RecordTimeout`: 128 clients that each stall a 2 MiB record hold
+of 1 MiB and a quarter to spare), charged fragment by fragment as each is
+announced and credited when its call has run, or its connection ended. A
+record that holds nothing yet and finds no room waits unread, and is dropped
+at `RecordTimeout`; one that already holds a part is dropped at once rather
+than wait for records that wait for it: 128 clients that each stall a 2 MiB record hold
 160 MiB, not 256 MiB and the garbage of growing them. (Under a `ulimit -v`, a
 cgo build also needs `MALLOC_ARENA_MAX` set: glibc reserves 64 MiB of address
 space per thread, which no budget of ours counts.) Replies leave as they are ready and are

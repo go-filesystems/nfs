@@ -162,7 +162,8 @@ const (
 // readChunk is the least a record buffer grows by at a time. The buffer never
 // grows by what a fragment header CLAIMS, only by what has arrived: a header
 // is four bytes anyone can send, and trusting it would let a client that
-// sends nothing else make the server allocate a whole record.
+// sends nothing else make the server allocate a whole record. (The record
+// BUDGET is charged what the header claims, which costs no memory.)
 const readChunk = 4096
 
 // lastFragment is the high bit of a record-marking header.
@@ -274,13 +275,22 @@ type Server struct {
 	MaxInFlightTotal int
 
 	// MaxRecordBytes caps the bytes of record buffers held by calls across
-	// every connection: a call is charged the capacity of its record's buffer
-	// once that outgrows the 8 KiB a connection keeps, and is credited when it
-	// has run (or its record failed). Zero or less means
-	// [DefaultMaxRecordBytes]. A record that finds no room waits, without
-	// reading further, so the peer waits in the transport's window; it is
-	// dropped with its connection when RecordTimeout passes first. A record
-	// larger than the whole budget is refused.
+	// every connection: a call is charged each fragment of its record when
+	// the fragment is announced, once the record outgrows the 8 KiB a
+	// connection keeps, and is credited when it has run (or its record
+	// failed, or its connection ended, a panic included). Zero or less means
+	// [DefaultMaxRecordBytes]. A record that holds nothing yet and finds no
+	// room waits, without reading further, so the peer waits in the
+	// transport's window; it is dropped with its connection when
+	// RecordTimeout passes first. A record that already holds a part and
+	// finds no room for its next fragment is dropped at once: it would
+	// otherwise wait for records that wait for it. A record larger than the
+	// whole budget is refused.
+	//
+	// A record sent in several fragments may hold up to a quarter more than
+	// its size while it arrives (its buffer grows by steps that do not follow
+	// the size of the fragments), so a budget below 1.25 times MaxRecord can
+	// refuse such a record that one fragment would have carried.
 	//
 	// MaxInFlightTotal counts calls and this counts their bytes: the first
 	// alone lets every call hold a record of MaxRecord bytes, twice what a
@@ -366,8 +376,16 @@ type charge struct {
 	n        int64           // bytes held
 }
 
-// grow makes the charge cover a buffer of total bytes, waiting for room until
-// the record's deadline or the server's end. On error the charge is unchanged.
+// grow makes the charge cover a buffer of total bytes. On error the charge is
+// unchanged.
+//
+// Only a charge that holds NOTHING waits for room, until the record's deadline
+// or the server's end. One that holds bytes already and finds no room for
+// more is refused at once: records that each hold a part of the budget and
+// wait for the rest would wait for one another, and all be dropped, where
+// each would have fitted in its turn. So a record is charged a whole fragment
+// when the fragment is announced (see readRecord), and waits at most once,
+// empty-handed.
 func (c *charge) grow(total int) error {
 	n := int64(total) - c.n
 	if n <= 0 {
@@ -378,6 +396,9 @@ func (c *charge) grow(total int) error {
 		return fmt.Errorf("%w: %w", errRecordBudget, inflight.ErrExceedsBudget)
 	}
 	if !c.b.TryAcquire(n) {
+		if c.n > 0 {
+			return fmt.Errorf("%w: %d bytes held, no room for %d more", errRecordBudget, c.n, n)
+		}
 		ctx := c.ctx
 		if !c.deadline.IsZero() {
 			var cancel context.CancelFunc
@@ -390,6 +411,14 @@ func (c *charge) grow(total int) error {
 	}
 	c.n += n
 	return nil
+}
+
+// handOff gives what the charge holds to the caller, who releases it: the
+// charge itself holds nothing afterwards, so it cannot be credited twice.
+func (c *charge) handOff() charge {
+	given := *c
+	c.n = 0
+	return given
 }
 
 // release credits everything the charge holds.
@@ -535,6 +564,16 @@ func (s *Server) serveConn(raw net.Conn) {
 	// entry in the table for a connection nobody can close.
 	c := raw
 	var cn *inflight.Conn
+	// ch is what the record being read or decoded holds of the record budget.
+	// It is this loop's until handOff gives it to the call's runner, and every
+	// way out of the loop, a panic included, credits what is still here.
+	var ch charge
+	// held is the slot, and with it the server-wide call token, of that same
+	// record: this loop's until the call is handed to cn, and given up on
+	// every way out, a panic included. A token lost at each panic of an
+	// Authenticator left, after MaxInFlightTotal of them, a server that
+	// answered nothing and a Close that never returned.
+	var held *inflight.Slot
 	defer func() {
 		// A panic outside a procedure — in an Authenticator, say — costs
 		// this connection and nothing more. The one inside a procedure is
@@ -542,7 +581,11 @@ func (s *Server) serveConn(raw net.Conn) {
 		if r := recover(); r != nil {
 			s.logf("rpc: panic serving %v: %v\n%s", raw.RemoteAddr(), r, debug.Stack())
 		}
+		ch.release()
 		if cn != nil {
+			if held != nil {
+				cn.Abandon(held)
+			}
 			// Requests still in flight finish (or fail on the closing stream)
 			// before the connection is forgotten.
 			cn.Wait()
@@ -588,7 +631,8 @@ func (s *Server) serveConn(raw net.Conn) {
 		if err != nil {
 			return
 		}
-		ch := charge{b: records, ctx: ctx}
+		held = sl
+		ch = charge{b: records, ctx: ctx}
 		if record > 0 {
 			// The slot and the token are held while the rest of the record
 			// arrives, so the time that takes is bounded on its own, shorter
@@ -608,8 +652,6 @@ func (s *Server) serveConn(raw net.Conn) {
 		}
 		req, err := s.readRecord(pr, sl.In[:0], &ch)
 		if err != nil {
-			ch.release()
-			cn.Abandon(sl)
 			return
 		}
 		// The reply starts after room for its record mark: see writeRecord.
@@ -626,26 +668,26 @@ func (s *Server) serveConn(raw net.Conn) {
 			// Nothing sensible can be replied to a message that is not
 			// even a call, so the connection goes.
 			giveBack(req)
-			ch.release()
-			cn.Abandon(sl)
 			return
 		}
 		active.Add(1)
+		held = nil // cn's from here: it runs, writes and releases
 		switch {
 		case later.run == nil:
 			// Answered without a procedure (a refusal, a probe, a context
 			// establishment): in order, alone.
 			giveBack(req)
 			ch.release()
+			reply = fitted(reply)
 			cn.Barrier(sl, func(*inflight.Slot) ([]byte, error) {
 				defer active.Add(-1)
 				setMark(reply)
 				return reply, nil
 			})
 		case later.ranged:
-			cn.Go(sl, later.span, s.runner(later.run, req, ch, &active))
+			cn.Go(sl, later.span, s.runner(later.run, req, ch.handOff(), &active))
 		default:
-			cn.Barrier(sl, s.runner(later.run, req, ch, &active))
+			cn.Barrier(sl, s.runner(later.run, req, ch.handOff(), &active))
 		}
 		if startTLS {
 			// The reply saying STARTTLS must be out before anything else
@@ -681,9 +723,26 @@ func (s *Server) runner(run func() []byte, req []byte, ch charge, active *atomic
 		}()
 		out = run()
 		giveBack(req)
+		out = fitted(out)
 		setMark(out)
 		return out, nil
 	}
+}
+
+// fitted returns reply in a buffer of its own size when the one it was built
+// in is a lent buffer it fills less than a quarter of, and gives that one
+// back. A reply is built in whatever buffer the pool had -- a READ's megabyte
+// must not be copied behind a mark, nor allocated anew for each call -- and
+// the pool also holds the buffers of the largest records: a reply of four
+// bytes then kept 2 MiB, charged to nothing, until the client had read it.
+func fitted(reply []byte) []byte {
+	if cap(reply) <= smallBuffer || len(reply) > cap(reply)/4 {
+		return reply
+	}
+	own := make([]byte, len(reply))
+	copy(own, reply)
+	giveBack(reply)
+	return own
 }
 
 var errPanic = errors.New("rpc: panic answering a call")
@@ -816,8 +875,9 @@ func (s *Server) certPrincipal(st *tls.ConnectionState) string {
 }
 
 // readRecord reassembles one RPC record from its fragments, appending to dst.
-// A buffer larger than dst's own is charged to ch, by its capacity, BEFORE it
-// is made or borrowed; on error the caller releases ch.
+// A record that outgrows dst's own buffer is charged to ch, each fragment in
+// full when it is announced, BEFORE a buffer is made or borrowed for it. ch
+// stays the caller's, error or not: serveConn credits it on every way out.
 func (s *Server) readRecord(r io.Reader, dst []byte, ch *charge) ([]byte, error) {
 	limit := s.MaxRecord
 	if limit <= 0 {
@@ -830,12 +890,25 @@ func (s *Server) readRecord(r io.Reader, dst []byte, ch *charge) ([]byte, error)
 		}
 		h := binary.BigEndian.Uint32(hdr[:])
 		n := int(h &^ lastFragment)
-		if len(dst)+n > limit {
+		// The subtraction, not len(dst)+n: on a 32-bit platform that sum
+		// wraps for an announced 2 GiB and passes as negative.
+		if n > limit-len(dst) {
 			return dst, errRecordTooLarge
 		}
-		// Read the fragment as it arrives, growing the buffer by at most what
-		// has already been received (and at least readChunk). A reused
-		// buffer with room enough reads the whole fragment in one go.
+		if need := len(dst) + n; need > cap(dst) {
+			// The whole fragment is charged when it is announced, before a
+			// byte of it is read or a buffer made for it: from here on the
+			// record asks the budget for nothing it could have to wait for
+			// while holding a part. The buffer itself still grows only as
+			// the bytes arrive, to this size at the most.
+			if err := ch.grow(need); err != nil {
+				return dst, err
+			}
+		}
+		// Read the fragment as it arrives, growing the buffer by steps that
+		// follow what has already been received, never the size the header
+		// announced. A reused buffer with room enough reads the whole
+		// fragment in one go.
 		for n > 0 {
 			k := n
 			if room := cap(dst) - len(dst); k > room {
@@ -854,12 +927,32 @@ func (s *Server) readRecord(r io.Reader, dst []byte, ch *charge) ([]byte, error)
 					// Otherwise a new buffer of exactly what has arrived and
 					// as much again (at least readChunk), and never more than
 					// the fragment needs: append's own growth would round
-					// that up by a quarter, uncounted.
+					// that up by a quarter, uncounted. It is within what the
+					// fragment was charged.
 					k = min(k, max(readChunk, len(dst)))
-					if err := ch.grow(len(dst) + k); err != nil {
-						return dst, err
+					// But, short of the record's last fragment (whose end is
+					// the last growth there is, and stays exact), never by
+					// less than a quarter of what is held (and readChunk),
+					// however small the fragment: every growth
+					// copies the whole buffer, so a step the size of the
+					// fragment made a record of S bytes in fragments of f
+					// cost S*S/2f bytes allocated and copied -- 35 GB for
+					// 256 KiB sent a byte at a time. RFC 5531 section 11
+					// allows a fragment of any size, zero included, so the
+					// cost must not follow it. The room past the fragment
+					// is charged before it is made, and a record the budget
+					// has no room to grow this way is refused: growing it
+					// byte by byte instead is the same cost again.
+					grow := k
+					if h&lastFragment == 0 {
+						// Nothing more is charged when k is already that
+						// much: the fragment was charged whole.
+						grow = max(k, min(max(readChunk, len(dst)/4), limit-len(dst)))
+						if err := ch.grow(len(dst) + grow); err != nil {
+							return dst, err
+						}
 					}
-					grown := make([]byte, len(dst), len(dst)+k)
+					grown := make([]byte, len(dst), len(dst)+grow)
 					copy(grown, dst)
 					dst = grown
 				}
