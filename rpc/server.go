@@ -73,6 +73,14 @@ type Call struct {
 	// the clear. A procedure that must not serve an unprotected caller has
 	// to look: nothing else distinguishes the two.
 	TLS *tls.ConnectionState
+	// Reached is set by a procedure once it has consulted the object it was
+	// called on (the backend answered about it). An answer given before that
+	// point, from argument validation, a size cap, a name check, or a handle
+	// that is not the keyed one, says nothing about the object, so a wrapper
+	// that tracks the object's health must not take it as a verdict on it.
+	// Opt-in on purpose: a procedure that forgets it loses only an early end
+	// to a run of failures, never ends another caller's.
+	Reached bool
 }
 
 // Proc is a procedure implementation.
