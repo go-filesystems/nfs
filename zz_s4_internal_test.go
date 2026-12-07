@@ -122,6 +122,9 @@ func TestS4LinkXDevByWriterEndsNoRun(t *testing.T) {
 	delete(s.byID, eb.id)
 	eb.id = s.byPath["/a"].id ^ 1
 	s.byID[eb.id] = eb
+	// The generation table is keyed by export id (#67): bind under the new
+	// one, as Export does, or every handle of /b is STALE.
+	eb.tok = s.handles.gens.bind(eb.id, eb.fs)
 	eb.ro = false
 	eb.allow = func(*rpc.Call) (bool, bool) { return true, true }
 	rb, st := s.attrFor(eb, "/")
