@@ -645,9 +645,9 @@ func (s *Server) procMknod(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, st, fattr{}, st)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	before, beforeSt := s.attrOfC(c, e, dir, dirObj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if beforeSt == StatusStale {
 		wccFail(c.Res, StatusStale, fattr{}, StatusStale)
 		return rpc.StatusSuccess
@@ -882,7 +882,7 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		wccFail(c.Res, st, fattr{}, st)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, aSt := s.attrOf(e, path, obj)
 	allowed := s.mayWrite(c, e)
 	// Only a caller that may write has its answer count: a read-only caller
@@ -894,7 +894,7 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		// medium now: a client that was told "committed" must be right.
 		syncErr = vs.Sync()
 	}
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if aSt != StatusOK {
 		wccFail(c.Res, aSt, fattr{}, aSt)
 		return rpc.StatusSuccess

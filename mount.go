@@ -18,7 +18,7 @@ func (s *Server) mountProgram() *rpc.Program {
 		Vers: VersionMount,
 		Procs: map[uint32]rpc.Proc{
 			mountProcNull:    func(*rpc.Call) rpc.Status { return rpc.StatusSuccess },
-			mountProcMnt:     s.procMnt,
+			mountProcMnt:     s.releasing(s.procMnt),
 			mountProcDump:    s.procDump,
 			mountProcUmnt:    s.procUmnt,
 			mountProcUmntAll: s.procUmntAll,
@@ -62,9 +62,9 @@ func (s *Server) procMnt(c *rpc.Call) rpc.Status {
 	}
 	// The root's handle carries the root's identity, so it is read under the
 	// filesystem lock like every other.
-	s.fsmu.Lock()
+	s.lockFS(c)
 	root, rootSt := s.attrFor(e, "/")
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if rootSt != StatusOK {
 		c.Res.Uint32(mountErrIO)
 		return rpc.StatusSuccess

@@ -59,7 +59,7 @@ func (s *Server) nfsProgram() *rpc.Program {
 	// the handle table, then the generation table; nothing takes renameMu while
 	// holding another.
 	shared := func(p rpc.Proc) rpc.Proc {
-		p = s.jukeboxBounded(p)
+		p = s.jukeboxBounded(s.releasing(p))
 		return func(c *rpc.Call) rpc.Status {
 			s.renameMu.RLock()
 			defer s.renameMu.RUnlock()
@@ -67,7 +67,7 @@ func (s *Server) nfsProgram() *rpc.Program {
 		}
 	}
 	exclusive := func(p rpc.Proc) rpc.Proc {
-		p = s.jukeboxBounded(p)
+		p = s.jukeboxBounded(s.releasing(p))
 		return func(c *rpc.Call) rpc.Status {
 			s.renameMu.Lock()
 			defer s.renameMu.Unlock()
@@ -302,9 +302,9 @@ func (s *Server) procGetAttr(c *rpc.Call) rpc.Status {
 		c.Res.Uint32(uint32(st))
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, st := s.attrOfC(c, e, path, obj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	c.Res.Uint32(uint32(st))
 	if st == StatusOK {
 		a.encode(c.Res)
@@ -323,7 +323,7 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	dirAttr, dirSt := s.attrOfC(c, e, dir, dirObj)
 	var objAttr fattr
 	objSt := dirSt
@@ -335,7 +335,7 @@ func (s *Server) procLookup(c *rpc.Call) rpc.Status {
 	case dirSt != StatusStale:
 		objAttr, objSt = s.attrFor(e, full)
 	}
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	// A stale directory leaves objSt == dirSt, so it is answered here: the status
 	// and an absent post_op_attr.
 	if objSt != StatusOK {
@@ -372,9 +372,9 @@ func (s *Server) procAccess(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, st := s.attrOfC(c, e, path, obj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if st != StatusOK {
 		c.Res.Uint32(uint32(st))
 		c.Res.Bool(false)
@@ -401,16 +401,16 @@ func (s *Server) procReadlink(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, aSt := s.attrOfC(c, e, path, obj)
 	if aSt == StatusStale {
-		s.fsmu.Unlock()
+		s.unlockFS(c)
 		c.Res.Uint32(uint32(StatusStale))
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
 	target, err := e.fs.ReadLink(path)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if err != nil {
 		// A driver with no symlinks reports its own error here; INVAL is
 		// what POSIX readlink(2) gives for a non-symlink.
@@ -461,9 +461,9 @@ func (s *Server) procRead(c *rpc.Call) rpc.Status {
 	// (interface v0.5.0) allows only the exclusive one, and readAt may trade it
 	// for the shared one around ReadAt alone ([WithConcurrentReads]).
 	if e.pathOps {
-		s.fsmu.LockIO()
+		s.lockFSIO(c)
 	} else {
-		s.fsmu.Lock()
+		s.lockFS(c)
 	}
 	a, aSt := s.attrOfC(c, e, path, obj)
 	if aSt != StatusOK {
@@ -487,9 +487,9 @@ func (s *Server) procRead(c *rpc.Call) rpc.Status {
 		}
 	}
 	if e.pathOps {
-		s.fsmu.UnlockIO()
+		s.unlockFSIO(c)
 	} else {
-		s.fsmu.Unlock()
+		s.unlockFS(c)
 	}
 	if st != StatusOK {
 		c.Res.Truncate(mark)
@@ -541,6 +541,9 @@ func (s *Server) readAt(e *export, path string, off uint64, count int, res *xdr.
 			// throughput over 4 and 8 connections, and only a driver whose
 			// ReadAt is expensive gains from the overlap.
 			if e.concurrentReads && !e.pathOps { // pathOps: already shared
+				// The call's hold record (c.Held) is left alone: this window
+				// is closed by the deferred swap back, which runs on a panic
+				// too, so the record is true again whenever the call unwinds.
 				s.fsmu.Unlock()
 				s.fsmu.LockIO()
 				defer func() {
@@ -659,7 +662,7 @@ func (s *Server) readdirCommon(c *rpc.Call) (e *export, path string, names []str
 	// fsmu is taken only now, AFTER fhArg: fhArg may call rediscover, which
 	// takes fsmu itself, and the lock is not re-entrant. Every non-garbage
 	// return below leaves fsmu held for the caller to release.
-	s.fsmu.Lock()
+	s.lockFS(c)
 	if st != StatusOK {
 		return e, path, nil, 0, fattr{}, st, false
 	}
@@ -720,7 +723,7 @@ func (s *Server) procReaddir(c *rpc.Call) rpc.Status {
 	}
 	count, err := c.Args.Uint32()
 	if err != nil {
-		s.fsmu.Unlock()
+		s.unlockFS(c)
 		return rpc.StatusGarbageArgs
 	}
 	dirSt := st
@@ -756,7 +759,7 @@ func (s *Server) procReaddir(c *rpc.Call) rpc.Status {
 		}
 	}
 	verf := cookieVerf(names)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 
 	c.Res.Uint32(uint32(st))
 	if st != StatusOK {
@@ -790,12 +793,12 @@ func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
 	}
 	dircount, err := c.Args.Uint32()
 	if err != nil {
-		s.fsmu.Unlock()
+		s.unlockFS(c)
 		return rpc.StatusGarbageArgs
 	}
 	maxcount, err := c.Args.Uint32()
 	if err != nil {
-		s.fsmu.Unlock()
+		s.unlockFS(c)
 		return rpc.StatusGarbageArgs
 	}
 	_ = dircount
@@ -839,7 +842,7 @@ func (s *Server) procReaddirPlus(c *rpc.Call) rpc.Status {
 		}
 	}
 	verf := cookieVerf(names)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 
 	c.Res.Uint32(uint32(st))
 	encodePostOp(c.Res, dirAttr, dirSt)
@@ -884,9 +887,9 @@ func (s *Server) procFsstat(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, aSt := s.attrOfC(c, e, path, obj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))
 		c.Res.Bool(false)
@@ -924,9 +927,9 @@ func (s *Server) procFsinfo(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, aSt := s.attrOfC(c, e, path, obj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))
 		c.Res.Bool(false)
@@ -966,9 +969,9 @@ func (s *Server) procPathconf(c *rpc.Call) rpc.Status {
 		c.Res.Bool(false)
 		return rpc.StatusSuccess
 	}
-	s.fsmu.Lock()
+	s.lockFS(c)
 	a, aSt := s.attrOfC(c, e, path, obj)
-	s.fsmu.Unlock()
+	s.unlockFS(c)
 	if aSt == StatusStale {
 		c.Res.Uint32(uint32(aSt))
 		c.Res.Bool(false)
