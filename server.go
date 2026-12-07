@@ -609,8 +609,12 @@ const errorDepth = 64
 // fallback: a hollow value (an os.SyscallError or a PathError with a nil Err,
 // a typed-nil *fs.PathError, an Err that is a typed-nil pointer) panics in
 // Unwrap or Error, and the guards in errorLeaves cover two types by name
-// only. The recover below covers every shape at the root, so a driver error
-// can never cost more than its own status.
+// only. The recover below covers every shape this function itself classifies,
+// so a driver error cannot cost more than its own status THERE. It does not
+// cover a call to errors.Is, errors.As or err.Error() made anywhere else on a
+// driver error (procRead's EOF test, say): such a panic unwinds the procedure
+// and the rpc layer answers SYSTEM_ERR, and the locks the call held are put
+// back by [Server.releasing].
 func statusFor(err error, fallback Status) (st Status) {
 	if err == nil {
 		return StatusOK

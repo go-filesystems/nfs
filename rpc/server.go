@@ -81,6 +81,12 @@ type Call struct {
 	// Opt-in on purpose: a procedure that forgets it loses only an early end
 	// to a run of failures, never ends another caller's.
 	Reached bool
+	// Held is a bit set a program's procedures keep for the resources they
+	// hold across a call (a lock, say): rpc never reads it. The program's
+	// own wrapper around a procedure reads it back when the procedure
+	// unwinds by panic, and releases what is still recorded, so a procedure
+	// that panics cannot leave a lock held for every later call.
+	Held uint32
 }
 
 // Proc is a procedure implementation.
