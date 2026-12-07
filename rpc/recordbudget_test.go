@@ -180,10 +180,16 @@ func slicesEqual(a, b []int) bool {
 func TestReadRecordRefusesARecordOverTheBudget(t *testing.T) {
 	emptyLentBuffers()
 	s := &Server{}
-	ch := &charge{b: inflight.NewBudget(64 << 10), ctx: context.Background()}
+	// The deadline is the record's: a refusal that waited for it instead of
+	// answering at once is a connection held for RecordTimeout by one mark.
+	start := time.Now()
+	ch := &charge{b: inflight.NewBudget(64 << 10), ctx: context.Background(), deadline: start.Add(2 * time.Second)}
 	got, err := s.readRecord(oneFragment(make([]byte, 100000)), nil, ch)
 	if !errors.Is(err, errRecordBudget) || !errors.Is(err, inflight.ErrExceedsBudget) {
 		t.Fatalf("readRecord = %v, want errRecordBudget wrapping ErrExceedsBudget", err)
+	}
+	if waited := time.Since(start); waited > time.Second {
+		t.Fatalf("the refusal took %v: it waited for room that cannot come", waited)
 	}
 	if cap(got) > 64<<10 || ch.n > 64<<10 {
 		t.Fatalf("the refused record holds %d bytes, charged %d, on a budget of %d", cap(got), ch.n, 64<<10)
@@ -202,10 +208,16 @@ func TestReadRecordLeavesALentBufferItHasNoRoomFor(t *testing.T) {
 	for range 50 { // sync.Pool drops puts at random under -race
 		emptyLentBuffers()
 		giveBack(make([]byte, 0, lent))
-		ch := &charge{b: inflight.NewBudget(lent - 1), ctx: context.Background()}
+		// The deadline bounds the wait of a lent buffer taken for a charge
+		// larger than the whole budget: that wait is for itself.
+		start := time.Now()
+		ch := &charge{b: inflight.NewBudget(lent - 1), ctx: context.Background(), deadline: start.Add(2 * time.Second)}
 		got, err := s.readRecord(oneFragment(make([]byte, 20000)), nil, ch)
 		if err != nil || cap(got) != 20000 || ch.n != 20000 {
 			t.Fatalf("readRecord = %v, a buffer of %d bytes charged %d; want 20000 and 20000", err, cap(got), ch.n)
+		}
+		if waited := time.Since(start); waited > time.Second {
+			t.Fatalf("the record took %v: it waited for room that cannot come", waited)
 		}
 	}
 }
