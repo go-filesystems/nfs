@@ -604,10 +604,22 @@ const errorDepth = 64
 //
 // An error whose chain loops makes errors.Is below spin before errorText is
 // reached (errorDepth cannot help there): a driver bug, accepted.
-func statusFor(err error, fallback Status) Status {
+//
+// An error whose own methods panic is a driver bug too, and it answers the
+// fallback: a hollow value (an os.SyscallError or a PathError with a nil Err,
+// a typed-nil *fs.PathError, an Err that is a typed-nil pointer) panics in
+// Unwrap or Error, and the guards in errorLeaves cover two types by name
+// only. The recover below covers every shape at the root, so a driver error
+// can never cost more than its own status.
+func statusFor(err error, fallback Status) (st Status) {
 	if err == nil {
 		return StatusOK
 	}
+	defer func() {
+		if recover() != nil {
+			st = fallback
+		}
+	}()
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return StatusNoEnt
