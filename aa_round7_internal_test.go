@@ -438,24 +438,42 @@ func TestBoundOnlyTouchesAJukeboxPastTheWindow(t *testing.T) {
 
 // W4: a path error or a link error with nothing inside it is a driver bug, not
 // a crash of the server.
+//
+// ⛔ The test itself never calls Error on these values, which is what the
+// server must survive: fmt.Errorf("%w") and a "%v" of err both do, outside
+// any recover of ours. Under qemu-user (the ppc64le lane) the nil
+// dereference inside PathError.Error is not always turned into a panic but
+// can be a fatal fault, which killed the whole test binary on main at
+// a1220bc. Cases are named by a label, and the wrapper does not format
+// what it wraps.
 func TestErrorTextSurvivesAnEmptyPathError(t *testing.T) {
-	for _, err := range []error{
-		&fs.PathError{Op: "stat", Path: "x"},
-		&os.LinkError{Op: "link", Old: "a", New: "b"},
-		fmt.Errorf("wrapped: %w", &fs.PathError{Op: "stat", Path: "x"}),
+	for _, c := range []struct {
+		label string
+		err   error
+	}{
+		{"path", &fs.PathError{Op: "stat", Path: "x"}},
+		{"link", &os.LinkError{Op: "link", Old: "a", New: "b"}},
+		{"wrapped path", silentWrap{&fs.PathError{Op: "stat", Path: "x"}}},
 	} {
 		func() {
 			defer func() {
 				if r := recover(); r != nil {
-					t.Errorf("%v: panic %v", err, r)
+					t.Errorf("%s: panic %v", c.label, r)
 				}
 			}()
-			if got := statusFor(err, StatusIO); got != StatusIO {
-				t.Errorf("%v: %v, want the fallback", err, got)
+			if got := statusFor(c.err, StatusIO); got != StatusIO {
+				t.Errorf("%s: %v, want the fallback", c.label, got)
 			}
 		}()
 	}
 }
+
+// silentWrap wraps an error without reading its text: the wrapper a driver
+// would build with %w, minus the call to Error that %w makes at once.
+type silentWrap struct{ inner error }
+
+func (w silentWrap) Error() string { return "wrapped" }
+func (w silentWrap) Unwrap() error { return w.inner }
 
 // Windows names descriptor exhaustion ERROR_TOO_MANY_OPEN_FILES, a different
 // value from EMFILE; both spellings (and ENFILE) are JUKEBOX everywhere.
