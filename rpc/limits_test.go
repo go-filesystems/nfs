@@ -217,7 +217,7 @@ func TestReadRecordGrowsWithWhatArrives(t *testing.T) {
 	in.Write(hdr[:])
 	in.Write(make([]byte, 10))
 	s := &Server{}
-	dst, err := s.readRecord(&in, nil)
+	dst, err := s.readRecord(&in, nil, roomy())
 	if err == nil {
 		t.Fatal("a truncated fragment was accepted")
 	}
@@ -234,7 +234,7 @@ func TestReadRecordGrowsWithWhatArrives(t *testing.T) {
 	binary.BigEndian.PutUint32(hdr[:], lastFragment|uint32(len(want)-100000))
 	in.Write(hdr[:])
 	in.Write(want[100000:])
-	got, err := s.readRecord(&in, nil)
+	got, err := s.readRecord(&in, nil, roomy())
 	if err != nil || !bytes.Equal(got, want) {
 		t.Fatalf("large record: err %v, %d bytes, equal %v", err, len(got), bytes.Equal(got, want))
 	}

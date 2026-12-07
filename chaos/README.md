@@ -72,7 +72,8 @@ no PANIC-only catches): the oracles are tested to detect what they claim to.
 | duplicate (also of a fragmented record) | proxy | `TestIntegrityProxyDuplicates` (I1, I3, I4 strict; I6 stale blocks recorded as `OBSERVED go-filesystems/nfs#56`, not asserted); by hand: the I5 tests in `protocol_test.go` |
 | fragmented records, layouts and one byte at a time | direct and proxy | `TestFragmentedRecords` |
 | never-ending / oversized record | direct | `TestFragmentedRecords`, `TestFramingBombIsBounded`, `FuzzRawRecords` |
-| oversized record under `ulimit -v` | server process, RLIMIT_AS 2 GiB | `TestFramingBombUnderAddressSpaceLimit` (linux, without `-race`; own CI step, `CHAOS_REQUIRE_LIMIT=1` makes a skip a failure) |
+| oversized record under `ulimit -v` | server process, RLIMIT_AS 2 GiB | `TestFramingBombUnderAddressSpaceLimit` (linux, without `-race`; own CI step, `CHAOS_REQUIRE_LIMIT=1` makes a skip a failure; the server runs with `MALLOC_ARENA_MAX=1`, see below) |
+| full-size records stalled a byte from their end, more than the server takes calls | direct, and the server process under RLIMIT_AS | `TestFramingBombIsBounded` (live heap read while they are held: between 96 and 192 MiB for a 160 MiB record budget), `TestFramingBombUnderAddressSpaceLimit` |
 | ENOSPC, EIO, short write, sync fail, close fail | faultfs | `fault_test.go`, `TestIntegritySyncedCommitSyncFailures` |
 | slow sync | faultfs | `fault_test.go` |
 | restart with the same key | env | I2, I1 |
@@ -124,5 +125,12 @@ non-required job (`chaos-strict`) and keeps its verdict table as an artifact.
 CI sizes are small (seconds). `CHAOS_LONG=1` selects the nightly sizes. The
 bomb test sets a Go memory limit; CI also sets `GOMEMLIMIT`. Fuzz corpora are
 committed under `testdata/fuzz/`.
+
+The address-space test limits the SERVER process to 2 GiB and starts it with
+`MALLOC_ARENA_MAX=1`. With cgo, glibc reserves a 64 MiB malloc arena per thread
+that calls into it, on top of what the Go runtime reserves: an idle server
+measured 1.31 GiB of address space with one arena and 1.64 to 2.0 GiB without,
+depending on scheduling alone, which made the limit a test of luck. Under 200
+stalled 2 MiB records the server measured 1.61 GiB (linux/arm64, Go 1.27.4).
 
 See `NIGHTLY.md` for the external suites that run outside CI.

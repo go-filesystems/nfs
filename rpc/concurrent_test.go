@@ -380,19 +380,24 @@ func TestReadRecordMovesIntoALentBuffer(t *testing.T) {
 	for borrow(1) != nil { // empty the pool other tests filled
 	}
 	payload := bytes.Repeat([]byte{7}, 20000)
+	const lent = 21000 // within an eighth of the record: see readRecord
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], lastFragment|uint32(len(payload)))
 	s := &Server{}
 	for range 200 { // a dropped put just means another round
-		giveBack(make([]byte, 0, 64<<10))
+		giveBack(make([]byte, 0, lent))
 		var rec bytes.Buffer
 		rec.Write(hdr[:])
 		rec.Write(payload)
-		got, err := s.readRecord(&rec, make([]byte, 0, smallBuffer))
+		ch := roomy()
+		got, err := s.readRecord(&rec, make([]byte, 0, smallBuffer), ch)
 		if err != nil || !bytes.Equal(got, payload) {
 			t.Fatalf("readRecord = %d bytes, %v", len(got), err)
 		}
-		if cap(got) == 64<<10 {
+		if cap(got) == lent {
+			if ch.n != lent {
+				t.Fatalf("a lent buffer of %d bytes was charged %d", lent, ch.n)
+			}
 			return
 		}
 	}
@@ -403,7 +408,7 @@ func TestReadRecordMovesIntoALentBuffer(t *testing.T) {
 // header that ends early is only met inside readRecord.
 func TestReadRecordRefusesAShortHeader(t *testing.T) {
 	s := &Server{}
-	if _, err := s.readRecord(bytes.NewReader([]byte{0x80, 0}), nil); err == nil {
+	if _, err := s.readRecord(bytes.NewReader([]byte{0x80, 0}), nil, roomy()); err == nil {
 		t.Fatal("a 2-byte record header was accepted")
 	}
 }
