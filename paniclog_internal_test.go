@@ -69,3 +69,34 @@ func TestPanicLogSitesAreIndependentAndTheValueIsQuoted(t *testing.T) {
 		t.Fatalf("the value is not quoted: %q", out)
 	}
 }
+
+type stringerOnly struct{}
+
+func (stringerOnly) String() string { return "via String" }
+
+type errorAndStringer struct{}
+
+func (errorAndStringer) Error() string  { return "via Error" }
+func (errorAndStringer) String() string { return "via String" }
+
+// describePanic prefers Error over String over fmt.Sprint, and survives a
+// value whose method panics.
+func TestDescribePanicPicksTheRightRendering(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want string
+	}{
+		{errorAndStringer{}, "via Error"},
+		{stringerOnly{}, "via String"},
+		{42, "42"},
+		{(*stringerPanics)(nil), "(unprintable value)"},
+	} {
+		if got := describePanic(tc.v); got != tc.want {
+			t.Errorf("describePanic(%#v) = %q, want %q", tc.v, got, tc.want)
+		}
+	}
+}
+
+type stringerPanics struct{ s string }
+
+func (p *stringerPanics) String() string { return p.s }
