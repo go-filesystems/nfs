@@ -256,6 +256,7 @@ var lockHelpers = map[string]bool{
 
 func sourceFiles(t *testing.T) (*token.FileSet, []*ast.File, []string) {
 	t.Helper()
+	sourcesHere(t) // skips on an emulated target; a native run still fails below if nothing was checked
 	names, err := filepath.Glob("*.go")
 	if err != nil {
 		t.Fatal(err)
