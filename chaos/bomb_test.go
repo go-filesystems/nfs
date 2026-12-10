@@ -66,6 +66,46 @@ func hostileFraming(addr string, conns int) (sent, neverRefused int64, idle []ne
 	return sentTotal.Load(), never.Load(), idle
 }
 
+// stalledRecords opens conns connections that each send a record of the
+// largest size the server accepts, all but its last byte, and returns them
+// once the server has had the time to read what it will: (c), the framing that
+// is never refused, because nothing in it is wrong yet. Each holds a call's
+// share of the server until the caller closes it.
+func stalledRecords(addr string, conns int) []net.Conn {
+	// A non-final fragment of 1 MiB, then a final one a byte short: 2 MiB.
+	chunk := make([]byte, 2*(4+1<<20)-1)
+	chunk[1] = 0x10
+	chunk[4+1<<20], chunk[4+1<<20+1] = 0x80, 0x10
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var held []net.Conn
+	for i := 0; i < conns; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, err := net.Dial("tcp", addr)
+			if err != nil {
+				return
+			}
+			mu.Lock()
+			held = append(held, c)
+			mu.Unlock()
+			// A server that has no room left stops reading, so this may
+			// block: it is the server's refusal, not an error of the test.
+			_ = c.SetWriteDeadline(time.Now().Add(3 * time.Second))
+			_, _ = c.Write(chunk)
+		}()
+	}
+	wg.Wait()
+	time.Sleep(time.Second)
+	return held
+}
+
+// stalledConns is how many records [stalledRecords] holds in the bomb tests:
+// more than the calls the server takes at once (128), each of 2 MiB, so 256 MiB
+// asked of a record budget of 160 MiB.
+const stalledConns = 200
+
 // R1: hostile framing cannot make the server hold unbounded memory. Many
 // connections that (a) claim a 2 GiB record and never send it, or (b) stream
 // never-ending non-final fragments, are bounded; the heap grows by a small
@@ -93,6 +133,22 @@ func TestFramingBombIsBounded(t *testing.T) {
 	}
 	if _, err := cl.Getattr(root); err != nil {
 		t.Fatalf("the server stopped serving: %v", err)
+	}
+
+	// (c) records of the largest size, stalled a byte from their end. The
+	// heap is read WHILE they are held: what they hold is bounded by the
+	// record budget (160 MiB), not by 128 calls times what one record grew to.
+	held := stalledRecords(e.addr, stalledConns)
+	during := heapInUse()
+	for _, c := range held {
+		c.Close()
+	}
+	growth = int64(during) - int64(before)
+	t.Logf("%d stalled records of 2 MiB: live heap %d -> %d KiB", len(held), before>>10, during>>10)
+	check(t, "R1-stalled-records-heap", growth > 192<<20, fmt.Sprintf("live heap grew by %d MiB under %d stalled records", growth>>20, len(held)))
+	check(t, "R1-stalled-records-charged", growth < 96<<20, fmt.Sprintf("live heap grew by only %d MiB: the records were not held, so the bound was not tested", growth>>20))
+	if _, err := cl.Getattr(root); err != nil {
+		t.Fatalf("the server stopped serving after the stalled records: %v", err)
 	}
 	// And a fresh connection is still answered in time.
 	c, err := nfsclient.Dial(e.addr)

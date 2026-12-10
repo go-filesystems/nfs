@@ -32,7 +32,12 @@ func TestFramingBombUnderAddressSpaceLimit(t *testing.T) {
 	}
 	const limit = 2 << 30
 	cd := newCrashDir(t, false)
-	srv := startServerProc(t, cd.dir, cd.keyFile, false, envServerAS+"="+strconv.Itoa(limit))
+	// MALLOC_ARENA_MAX=1: with cgo, glibc reserves a 64 MiB malloc arena per
+	// thread that calls into it, so the address space of an idle server moved
+	// by hundreds of MiB with the scheduling (1.31 GiB with one arena, 1.64 to
+	// 2.0 GiB without, measured), and this test failed on a 4 MiB allocation
+	// with 53 MB in use. One arena makes the limit measure the server.
+	srv := startServerProc(t, cd.dir, cd.keyFile, false, envServerAS+"="+strconv.Itoa(limit), "MALLOC_ARENA_MAX=1")
 	cl := nfsclient.New(srv.addr)
 	defer cl.Close()
 	root, err := cl.Mount("/")
@@ -50,5 +55,14 @@ func TestFramingBombUnderAddressSpaceLimit(t *testing.T) {
 	}
 	if _, err := cl.Getattr(root); err != nil {
 		t.Fatalf("R1-address-space: the server did not survive hostile framing under a %d MiB limit: %v", limit>>20, err)
+	}
+	// Records that are never refused: full-size, stalled a byte from their
+	// end, more of them than the server takes calls. Before the record budget
+	// this killed the server under this limit.
+	for _, c := range stalledRecords(srv.addr, stalledConns) {
+		c.Close()
+	}
+	if _, err := cl.Getattr(root); err != nil {
+		t.Fatalf("R1-address-space: the server did not survive %d stalled records under a %d MiB limit: %v", stalledConns, limit>>20, err)
 	}
 }

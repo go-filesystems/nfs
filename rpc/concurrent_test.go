@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -259,6 +260,12 @@ func TestServerWideBoundHoldsAcrossConnections(t *testing.T) {
 	s := &Server{MaxInFlight: 8, MaxInFlightTotal: 2}
 	addr := rangedServer(t, s, map[uint32]Proc{1: g.proc},
 		map[uint32]func(xdr.Decoder) (inflight.Span, bool){1: spanOf(false)})
+	// A failure below must not leave procedures at the gate: the server's
+	// Close, a cleanup registered before this one, waits for them, and the
+	// failure would read as a suite that never answers.
+	var once sync.Once
+	open := func() { once.Do(func() { close(g.release) }) }
+	t.Cleanup(open)
 	a, b := dialRPC(t, addr), dialRPC(t, addr)
 	a.send(1, 1, spanArgs(0, 0, 8))
 	a.send(2, 1, spanArgs(0, 0, 8))
@@ -270,7 +277,7 @@ func TestServerWideBoundHoldsAcrossConnections(t *testing.T) {
 	if x := waitStart(t, g); x != 3 {
 		t.Fatalf("started %d, want 3", x)
 	}
-	close(g.release)
+	open()
 }
 
 func TestSlowCallIsNotAnIdleConnection(t *testing.T) {
@@ -380,19 +387,24 @@ func TestReadRecordMovesIntoALentBuffer(t *testing.T) {
 	for borrow(1) != nil { // empty the pool other tests filled
 	}
 	payload := bytes.Repeat([]byte{7}, 20000)
+	const lent = 21000 // within an eighth of the record: see readRecord
 	var hdr [4]byte
 	binary.BigEndian.PutUint32(hdr[:], lastFragment|uint32(len(payload)))
 	s := &Server{}
 	for range 200 { // a dropped put just means another round
-		giveBack(make([]byte, 0, 64<<10))
+		giveBack(make([]byte, 0, lent))
 		var rec bytes.Buffer
 		rec.Write(hdr[:])
 		rec.Write(payload)
-		got, err := s.readRecord(&rec, make([]byte, 0, smallBuffer))
+		ch := roomy()
+		got, err := s.readRecord(&rec, make([]byte, 0, smallBuffer), ch)
 		if err != nil || !bytes.Equal(got, payload) {
 			t.Fatalf("readRecord = %d bytes, %v", len(got), err)
 		}
-		if cap(got) == 64<<10 {
+		if cap(got) == lent {
+			if ch.n != lent {
+				t.Fatalf("a lent buffer of %d bytes was charged %d", lent, ch.n)
+			}
 			return
 		}
 	}
@@ -403,7 +415,7 @@ func TestReadRecordMovesIntoALentBuffer(t *testing.T) {
 // header that ends early is only met inside readRecord.
 func TestReadRecordRefusesAShortHeader(t *testing.T) {
 	s := &Server{}
-	if _, err := s.readRecord(bytes.NewReader([]byte{0x80, 0}), nil); err == nil {
+	if _, err := s.readRecord(bytes.NewReader([]byte{0x80, 0}), nil, roomy()); err == nil {
 		t.Fatal("a 2-byte record header was accepted")
 	}
 }

@@ -742,6 +742,13 @@ type ConnLimits struct {
 	// Default [rpc.DefaultMaxInFlightTotal] (128). A call takes its share
 	// before its record is read and gives it back when its reply is written.
 	MaxInFlightTotal int
+	// MaxRecordBytes caps the bytes of record buffers the calls in progress
+	// hold across ALL connections, counted once a record outgrows 8 KiB.
+	// Default [rpc.DefaultMaxRecordBytes] (160 MiB: 128 WRITEs of 1 MiB and a
+	// quarter to spare); zero AND negative mean the default, there is no
+	// "no bound". A record that finds no room waits, unread, and is dropped
+	// with its connection at RecordTimeout. Raise it with MaxInFlightTotal.
+	MaxRecordBytes int64
 	// RecordTimeout bounds how long the rest of a record may take once its
 	// first byte has arrived, the time a call holds its share of the budget
 	// while it is being received. Default [rpc.DefaultRecordTimeout] (30 s).
@@ -765,6 +772,7 @@ func (s *Server) SetConnLimits(l ConnLimits) error {
 	s.rpcsrv.MaxConns = l.MaxConns
 	s.rpcsrv.MaxInFlight = l.MaxInFlight
 	s.rpcsrv.MaxInFlightTotal = l.MaxInFlightTotal
+	s.rpcsrv.MaxRecordBytes = l.MaxRecordBytes
 	s.rpcsrv.RecordTimeout = l.RecordTimeout
 	return nil
 }

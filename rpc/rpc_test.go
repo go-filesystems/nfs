@@ -315,7 +315,7 @@ func TestRecordTooLarge(t *testing.T) {
 		buf.Write(hdr[:])
 		buf.Write(make([]byte, 16))
 	}
-	if _, err := s.readRecord(&buf, nil); !errors.Is(err, errRecordTooLarge) {
+	if _, err := s.readRecord(&buf, nil, roomy()); !errors.Is(err, errRecordTooLarge) {
 		t.Fatalf("readRecord = %v, want errRecordTooLarge", err)
 	}
 }
@@ -491,7 +491,7 @@ func TestReadRecordTruncatedBody(t *testing.T) {
 	buf.Write(hdr[:])
 	buf.Write(make([]byte, 8))
 	s := &Server{}
-	if _, err := s.readRecord(&buf, nil); err == nil {
+	if _, err := s.readRecord(&buf, nil, roomy()); err == nil {
 		t.Fatal("readRecord accepted a fragment shorter than its header claimed")
 	}
 }
