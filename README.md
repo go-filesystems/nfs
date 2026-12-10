@@ -400,6 +400,29 @@ next used. At the cap, expired contexts are swept, and a new INIT that still
 finds no room is answered `GSS_S_FAILURE` in its results (RFC 2203 §5.2.3),
 which a client reads as "try again", not as a bad credential.
 
+Memory held by record buffers is bounded, and that bound is configurable. Record
+framing is read before any authentication, so any peer that can reach the port
+can ask the server to buffer. The record buffers of all connections together
+hold at most `MaxRecordBytes` (`ConnLimits.MaxRecordBytes`, which sets
+`rpc.Server.MaxRecordBytes`; zero means `DefaultMaxRecordBytes`, 160 MiB). A
+record the budget has no room for waits for room, and its connection is dropped
+if none is freed within `RecordTimeout` (`ConnLimits.RecordTimeout`, default
+30 s); a record larger than the whole budget is refused at once. Raise it
+together with `MaxInFlightTotal`. Before v0.19.3 the buffers were not counted
+and 128 calls of 2 MiB held 589 MiB at the peak, measured on linux/arm64 with
+Go 1.27.4 (about 330 MiB after).
+
+### Security advisories
+
+Fixed in the versions below; upgrade to v0.19.3 or later.
+
+| Advisory | Severity | Affected | Fixed |
+|---|---|---|---|
+| [GHSA-x7r7-xfm5-hhgr](https://github.com/go-filesystems/nfs/security/advisories/GHSA-x7r7-xfm5-hhgr): RPC record buffers not bounded in bytes (CWE-770) | Medium | < 0.19.3 | v0.19.3 |
+| [GHSA-pg28-mjwc-p666](https://github.com/go-filesystems/nfs/security/advisories/GHSA-pg28-mjwc-p666): a client can end another's JUKEBOX run (CWE-863) | Low | 0.17.0 to 0.19.0 | v0.19.1 |
+| [GHSA-v2wh-5qvc-g7xf](https://github.com/go-filesystems/nfs/security/advisories/GHSA-v2wh-5qvc-g7xf): JUKEBOX bound defeated by table eviction (CWE-400, CWE-770) | Low | 0.17.0 to 0.18.0 | v0.18.1 |
+| [GHSA-rrww-jg3c-wrr2](https://github.com/go-filesystems/nfs/security/advisories/GHSA-rrww-jg3c-wrr2): stale file handles resolve to another object (CWE-672, CWE-706) | High | < 0.17.0 | v0.17.0 |
+
 ## Verification
 
 `go test` drives the server **through the wire**, not through its Go API: an
