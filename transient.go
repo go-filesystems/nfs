@@ -264,13 +264,13 @@ func (t *transients) recoveredBy(export uint64, path string, who uint64) {
 		return
 	}
 	t.mu.Lock()
+	defer t.mu.Unlock()
 	k := keyOf(export, path)
 	if el, ok := t.since[k]; ok && endsRun(el.Value.(*transientEntry), who) {
 		t.order.Remove(el)
 		delete(t.since, k)
 	}
 	t.n.Store(int64(len(t.since)))
-	t.mu.Unlock()
 }
 
 // endsRun notes a definite answer about child who and reports whether the run

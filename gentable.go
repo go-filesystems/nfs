@@ -219,7 +219,8 @@ func (t *genTable) prune(keep map[uint64]struct{}) int {
 // would panic, and answers "different" (fail closed) instead.
 func sameFS(a, b filesystem.Filesystem) (same bool) {
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			logRecovered("sameFS", r)
 			same = false
 		}
 	}()

@@ -620,7 +620,8 @@ func statusFor(err error, fallback Status) (st Status) {
 		return StatusOK
 	}
 	defer func() {
-		if recover() != nil {
+		if r := recover(); r != nil {
+			logRecovered("statusFor", r)
 			st = fallback
 		}
 	}()
