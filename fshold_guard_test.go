@@ -1,4 +1,4 @@
-package nfs_test
+package nfs
 
 import (
 	"fmt"
@@ -254,7 +254,7 @@ var lockHelpers = map[string]bool{
 	"readdirCommon": true, // shared body of procReaddir and procReaddirPlus
 }
 
-func sourceFiles(t *testing.T) (*token.FileSet, []*ast.File, []string) {
+func parsedSources(t *testing.T) (*token.FileSet, []*ast.File, []string) {
 	t.Helper()
 	sourcesHere(t) // skips on an emulated target; a native run still fails below if nothing was checked
 	names, err := filepath.Glob("*.go")
@@ -288,7 +288,7 @@ func sourceFiles(t *testing.T) (*token.FileSet, []*ast.File, []string) {
 // unwinds by itself), and the ReadAt window of readAt, which swaps and
 // restores under defer.
 func TestFsmuIsTakenThroughTheCall(t *testing.T) {
-	fset, files, names := sourceFiles(t)
+	fset, files, names := parsedSources(t)
 	for i, f := range files {
 		if names[i] == "fshold.go" {
 			continue
@@ -303,7 +303,7 @@ func TestFsmuIsTakenThroughTheCall(t *testing.T) {
 // that releasing can put it back after a panic; a caller that is not wrapped
 // by releasing would leave the lock held.
 func TestLockFSCallersRunUnderReleasing(t *testing.T) {
-	fset, files, _ := sourceFiles(t)
+	fset, files, _ := parsedSources(t)
 	for _, e := range unwrappedCallers(fset, files, unlockedMountProcs, lockHelpers) {
 		t.Error(e)
 	}
