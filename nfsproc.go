@@ -108,6 +108,16 @@ func (s *Server) nfsProgram() *rpc.Program {
 		Ranges: map[uint32]func(xdr.Decoder) (inflight.Span, bool){
 			procRead: readRange,
 		},
+		// The procedures a retransmission must not run twice (RFC 1813
+		// §4.5, the duplicate request cache): run again, they answer an error
+		// the first copy did not (CREATE EXCL, REMOVE, RENAME...) or undo a
+		// later call (SETATTR, WRITE).
+		Cached: map[uint32]bool{
+			procSetAttr: true, procWrite: true, procCreate: true,
+			procMkdir: true, procSymlink: true, procMknod: true,
+			procRemove: true, procRmdir: true, procRename: true,
+			procLink: true,
+		},
 	}
 }
 

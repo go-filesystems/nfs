@@ -8,6 +8,25 @@ import (
 	"testing"
 )
 
+func TestRestIsWhatIsLeftAndConsumesNothing(t *testing.T) {
+	d := NewDecoder([]byte{0, 0, 0, 7, 1, 2, 3, 4})
+	if !bytes.Equal(d.Rest(), []byte{0, 0, 0, 7, 1, 2, 3, 4}) {
+		t.Fatalf("Rest = %x before decoding", d.Rest())
+	}
+	if v, _ := d.Uint32(); v != 7 {
+		t.Fatalf("Uint32 = %d", v)
+	}
+	if !bytes.Equal(d.Rest(), []byte{1, 2, 3, 4}) || len(d.Rest()) != 4 {
+		t.Fatalf("Rest = %x after one word", d.Rest())
+	}
+	if v, _ := d.Uint32(); v != 0x01020304 {
+		t.Fatalf("Rest consumed: next word = %#x", v)
+	}
+	if len(d.Rest()) != 0 {
+		t.Fatalf("Rest = %x at the end", d.Rest())
+	}
+}
+
 func TestRoundTrip(t *testing.T) {
 	e := NewEncoder(nil)
 	e.Uint32(0xdeadbeef)
