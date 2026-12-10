@@ -608,7 +608,7 @@ func (s *Server) serveConn(raw net.Conn) {
 		// always has.
 		record = idle
 	}
-	w := &connWriter{c: c, raw: raw, idle: idle}
+	w := &connWriter{c: c, raw: raw, idle: idle, window: record}
 	// The error is impossible: the writer is not nil, the order is one of the
 	// two, and the width is at least 1.
 	cn, _ = s.inflightPool().NewConn(w, inflight.AnyOrder, s.maxInFlight())
@@ -750,23 +750,58 @@ var errPanic = errors.New("rpc: panic answering a call")
 // connWriter writes one reply per Write, with its own deadline, and gives the
 // reply's buffer back. A failed write closes the connection, which is what
 // wakes the reader that is waiting for the next record.
+//
+// The deadline follows the client's PROGRESS: a reply leaves in steps of
+// writeStep bytes, and each step has window (the RecordTimeout) to be taken.
+// One deadline of IdleTimeout for the whole reply let a client that read
+// nothing hold the call's token, and the reply's buffer, for five minutes: as
+// many such clients as the server has tokens, and it answered nobody. A step
+// is written whole or the connection goes -- a TLS connection cannot write
+// again after a write that timed out, so the progress cannot be measured
+// inside one Write. The whole reply still has IdleTimeout at the most.
 type connWriter struct {
 	c, raw net.Conn
 	idle   time.Duration
+	window time.Duration // for each step; zero means the reply has idle, whole
 }
 
+// writeStep is what a client must take of a reply in each window: with the
+// default RecordTimeout, a little over 2 KiB a second.
+const writeStep = 64 << 10
+
 func (w *connWriter) Write(p []byte) (int, error) {
+	var end time.Time
 	if w.idle > 0 {
 		// Re-armed for each reply: the procedure's own time must not eat into
 		// the time the client is given to read it.
-		_ = w.c.SetWriteDeadline(time.Now().Add(w.idle))
+		end = time.Now().Add(w.idle)
 	}
-	n, err := w.c.Write(p)
+	done := 0
+	var err error
+	for {
+		step := p[done:]
+		deadline := end
+		if w.window > 0 {
+			step = step[:min(len(step), writeStep)]
+			if d := time.Now().Add(w.window); end.IsZero() || d.Before(end) {
+				deadline = d
+			}
+		}
+		if !deadline.IsZero() {
+			_ = w.c.SetWriteDeadline(deadline)
+		}
+		var n int
+		n, err = w.c.Write(step)
+		done += n
+		if err != nil || done >= len(p) {
+			break
+		}
+	}
 	giveBack(p)
 	if err != nil {
 		w.raw.Close()
 	}
-	return n, err
+	return done, err
 }
 
 // awaitRecord waits for the first byte of the next record, and returns it.
