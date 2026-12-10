@@ -621,7 +621,7 @@ func statusFor(err error, fallback Status) (st Status) {
 	}
 	defer func() {
 		if r := recover(); r != nil {
-			logRecovered("statusFor", r)
+			logRecovered(siteStatusFor, r)
 			st = fallback
 		}
 	}()
@@ -790,6 +790,9 @@ func (s *Server) SetErrorLog(l *log.Logger) error {
 		return ErrServing
 	}
 	s.rpcsrv.ErrorLog = l
+	// The panics statusFor and sameFS recover from have no Server in hand, so
+	// they report through the process-wide logger of the last SetErrorLog.
+	panicLogger.Store(l)
 	return nil
 }
 

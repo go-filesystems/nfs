@@ -1,43 +1,71 @@
 package nfs
 
 import (
-	"fmt"
+	"bytes"
 	"io/fs"
+	"log"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
-// A recovered panic in statusFor still answers the fallback, and is logged
-// with its value and stack, at most once per panicLogEvery.
-func TestStatusForLogsTheRecoveredPanicRateLimited(t *testing.T) {
-	var mu sync.Mutex
-	var lines []string
-	now := time.Unix(1000, 0)
-	panicLog.mu.Lock()
-	panicLog.last, panicLog.suppressed = time.Time{}, 0
-	panicLog.out = func(f string, a ...any) { mu.Lock(); lines = append(lines, fmt.Sprintf(f, a...)); mu.Unlock() }
-	panicLog.now = func() time.Time { return now }
-	panicLog.mu.Unlock()
-	t.Cleanup(func() {
-		panicLog.mu.Lock()
-		panicLog.out, panicLog.now = nil, nil
-		panicLog.mu.Unlock()
-	})
+func capturePanicLog(t *testing.T, now *time.Time) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	for _, s := range []*panicSite{siteStatusFor, siteSameFS} {
+		s.mu.Lock()
+		s.last, s.suppressed = time.Time{}, 0
+		s.mu.Unlock()
+	}
+	panicLogger.Store(log.New(&buf, "", 0))
+	panicLogNow = func() time.Time { return *now }
+	t.Cleanup(func() { panicLogger.Store(nil); panicLogNow = time.Now })
+	return &buf
+}
 
+// A recovered panic in statusFor still answers the fallback, and is logged
+// with its value and stack, through the SetErrorLog logger, at most once per
+// panicLogEvery.
+func TestStatusForLogsTheRecoveredPanicRateLimited(t *testing.T) {
+	now := time.Unix(1000, 0)
+	buf := capturePanicLog(t, &now)
 	var hollow *fs.PathError
 	for i := 0; i < 5; i++ {
 		if got := statusFor(hollow, StatusIO); got != StatusIO {
 			t.Fatalf("statusFor(hollow) = %v, want the fallback", got)
 		}
 	}
-	if len(lines) != 1 || !strings.Contains(lines[0], "statusFor") || !strings.Contains(lines[0], "goroutine") {
-		t.Fatalf("want one line with the value and a stack, got %q", lines)
+	out := buf.String()
+	if strings.Count(out, "recovered from a panic") != 1 || !strings.Contains(out, "statusFor") || !strings.Contains(out, "goroutine") {
+		t.Fatalf("want one report with the value and a stack, got %q", out)
 	}
+	buf.Reset()
 	now = now.Add(2 * panicLogEvery)
 	statusFor(hollow, StatusIO)
-	if len(lines) != 2 || !strings.Contains(lines[1], "(4 more suppressed") {
-		t.Fatalf("second report should count the 4 suppressed: %q", lines)
+	if !strings.Contains(buf.String(), "(4 more suppressed") {
+		t.Fatalf("second report should count the 4 suppressed: %q", buf.String())
+	}
+}
+
+// One site flooding must not hide the other, and a newline in the value must
+// not forge a line.
+func TestPanicLogSitesAreIndependentAndTheValueIsQuoted(t *testing.T) {
+	now := time.Unix(1000, 0)
+	buf := capturePanicLog(t, &now)
+	for i := 0; i < 10; i++ {
+		logRecovered(siteStatusFor, "flood")
+	}
+	logRecovered(siteSameFS, "evil\nnfs: forged line")
+	out := buf.String()
+	if !strings.Contains(out, "sameFS recovered") {
+		t.Fatalf("a statusFor flood hid the sameFS report: %q", out)
+	}
+	for _, l := range strings.Split(out, "\n") {
+		if strings.HasPrefix(l, "nfs: forged line") {
+			t.Fatalf("the panic value forged a log line: %q", out)
+		}
+	}
+	if !strings.Contains(out, `"evil\nnfs: forged line"`) {
+		t.Fatalf("the value is not quoted: %q", out)
 	}
 }

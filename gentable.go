@@ -220,7 +220,7 @@ func (t *genTable) prune(keep map[uint64]struct{}) int {
 func sameFS(a, b filesystem.Filesystem) (same bool) {
 	defer func() {
 		if r := recover(); r != nil {
-			logRecovered("sameFS", r)
+			logRecovered(siteSameFS, r)
 			same = false
 		}
 	}()
