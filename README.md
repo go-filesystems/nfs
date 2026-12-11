@@ -426,9 +426,11 @@ Memory held by record buffers is bounded, and that bound is configurable. Record
 framing is read before any authentication, so any peer that can reach the port
 can ask the server to buffer. The record buffers of all connections together
 hold at most `MaxRecordBytes` (`ConnLimits.MaxRecordBytes`, which sets
-`rpc.Server.MaxRecordBytes`; zero means `DefaultMaxRecordBytes`, 160 MiB). The
-budget counts the part of a record beyond the 8 KiB each connection keeps for
-itself; that 8 KiB and the replies (a READ holds up to 1 MiB) are not in it. A
+`rpc.Server.MaxRecordBytes`; zero means `DefaultMaxRecordBytes`, 160 MiB). A
+record of up to 8 KiB (the buffer each connection keeps for itself) is not
+counted; once a record outgrows it, the whole record is charged, those first
+8 KiB included, one whole fragment at a time. The replies (a READ holds up to
+1 MiB) are not in the budget. A
 record that holds nothing yet and finds no room waits unread, and its connection
 is dropped if none is freed within `RecordTimeout`
 (`ConnLimits.RecordTimeout`, default 30 s); a record that already holds a part
@@ -436,6 +438,11 @@ and finds no room for its next fragment is dropped at once; a record larger than
 the whole budget is refused. Raise it together with `MaxInFlightTotal`. Before
 v0.19.3 the buffers were not counted, and 128 calls of 2 MiB held 589 MiB at the
 peak, measured on linux/arm64 with Go 1.27.4.
+
+The duplicate request cache (see above) has a bound of its own, separate from
+the record budget: `ReplyCacheLimits.Bytes` defaults to
+`DefaultReplyCacheBytes` (4 MiB) of kept answers, beside its limits on entries
+(4096), age (120 s) and entries per client address.
 
 ### Security advisories
 
