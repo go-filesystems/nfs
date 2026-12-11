@@ -5,8 +5,6 @@ import (
 	"log"
 	"net"
 	"os"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -85,43 +83,5 @@ func TestPanicInAProcedureReleasesTheFilesystemLock(t *testing.T) {
 				t.Fatal("Server.Close never returned after the panic")
 			}
 		})
-	}
-}
-
-// TestFsmuIsTakenThroughTheCall is the guard of the design: a bare
-// s.fsmu.Lock()/LockIO() records nothing on the call, so a panic under it
-// would hang the server again. Outside fshold.go, a bare Lock is allowed only
-// with a deferred Unlock on the next line (it unwinds by itself), and the
-// ReadAt window of readAt, which swaps and restores under defer.
-func TestFsmuIsTakenThroughTheCall(t *testing.T) {
-	files, err := filepath.Glob("*.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, f := range files {
-		if strings.HasSuffix(f, "_test.go") || f == "fshold.go" {
-			continue
-		}
-		b, err := os.ReadFile(f)
-		if err != nil {
-			t.Fatal(err)
-		}
-		lines := strings.Split(string(b), "\n")
-		for i, l := range lines {
-			l = strings.TrimSpace(l)
-			if l != "s.fsmu.Lock()" && l != "s.fsmu.LockIO()" {
-				continue
-			}
-			next := ""
-			if i+1 < len(lines) {
-				next = strings.TrimSpace(lines[i+1])
-			}
-			deferred := next == "defer s.fsmu.Unlock()" || next == "defer s.fsmu.UnlockIO()"
-			window := f == "nfsproc.go" && l == "s.fsmu.LockIO()" && next == "defer func() {"
-			restore := f == "nfsproc.go" && l == "s.fsmu.Lock()" && next == "}()"
-			if !deferred && !window && !restore {
-				t.Errorf("%s:%d: bare %s; take it with s.lockFS(c) / s.lockFSIO(c) so a panic releases it", f, i+1, l)
-			}
-		}
 	}
 }

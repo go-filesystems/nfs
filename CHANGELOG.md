@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A panic recovered from a driver's error (in the status mapping and the
+  same-filesystem check) is now logged to the error log with its value and
+  stack, at most once per second per site (the ones between are counted and
+  reported with the next line), through a process-wide logger: the one given
+  to the last `Server.SetErrorLog` of the process, or the `log` package's
+  standard logger (go-filesystems/nfs#72).
 - Duplicate request cache (go-filesystems/nfs#56): a retransmitted SETATTR,
   WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME or LINK is
   answered the first answer and does not run again, also over a new
