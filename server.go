@@ -788,6 +788,11 @@ func (s *Server) SetConnLimits(l ConnLimits) error {
 // a procedure that panicked, answered SYSTEM_ERR, for one. Nil means the log
 // package's standard logger.
 //
+// The logger is shared by every Server in the process: the panics a driver's
+// errors raise inside statusFor and sameFS are reported through the logger of
+// the LAST SetErrorLog call of any Server, since those two have no Server in
+// hand. Servers that need different logs for these reports cannot have them.
+//
 // Call it before Serve.
 func (s *Server) SetErrorLog(l *log.Logger) error {
 	s.mu.Lock()
