@@ -298,14 +298,13 @@ jobs:
   # ----------------------------------------------------------------------
   # chaos-strict — the same suite with the known failures turned into
   # failures (CHAOS_STRICT=1) and the verdict table kept as an artifact. It is
-  # NOT a required check: it is red for as long as go-filesystems/nfs#56 and #57
-  # are open, and shows which invariants still fail on the current server.
+  # a required check since go-filesystems/nfs#56 and #57 were fixed and the
+  # known-failure list became empty: any invariant that fails is a red build.
   # ----------------------------------------------------------------------
   chaos-strict:
-    name: chaos harness (strict, not required)
+    name: chaos harness (strict)
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v7
         with:

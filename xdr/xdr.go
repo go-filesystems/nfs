@@ -177,6 +177,11 @@ func (d *Decoder) cap() int {
 // Remaining reports how many undecoded bytes are left.
 func (d *Decoder) Remaining() int { return len(d.buf) - d.off }
 
+// Rest returns the undecoded bytes without consuming them. Unlike every
+// decoding method it does NOT copy: the slice aliases the Decoder's buffer, so
+// it is for reading at once (a checksum, say), never for keeping.
+func (d *Decoder) Rest() []byte { return d.buf[d.off:] }
+
 // Uint32 decodes a 32-bit unsigned integer.
 func (d *Decoder) Uint32() (uint32, error) {
 	if d.Remaining() < 4 {

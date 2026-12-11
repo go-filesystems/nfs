@@ -111,6 +111,28 @@ type Program struct {
 	// them, run in arrival order; every procedure with no entry runs alone,
 	// after everything before it has been answered.
 	Ranges map[uint32]func(args xdr.Decoder) (inflight.Span, bool)
+	// Cached lists the procedures whose answers the duplicate request cache
+	// keeps (see [ReplyCache]): those that must not run twice for one call,
+	// because running them again answers differently or undoes what a later
+	// call did. A retransmission of such a call is answered what the first
+	// copy was answered.
+	Cached map[uint32]bool
+	// Admit, when set, judges a call of a Cached procedure before the cache
+	// is consulted. A call it refuses runs uncached, so the procedure itself
+	// answers it (with its own refusal). The cache answers a retransmission
+	// without running anything, so a per-call authorisation that the
+	// procedure would have made must be made here, or a caller the server
+	// refuses now could be given an answer made for an earlier caller. Admit
+	// is given a COPY of the decoder positioned at the arguments; it must
+	// not write results, and must be safe for concurrent use.
+	Admit func(c *Call) bool
+	// Keep, when set, says whether the successful answer body of a Cached
+	// procedure is kept. An answer that tells the client to try again later
+	// (NFS3ERR_JUKEBOX) must not be: the client retries with the SAME xid, and
+	// a kept answer would be replayed to every retry without the procedure
+	// ever running again. An answer not kept is forgotten, and a copy waiting
+	// for it runs the procedure itself.
+	Keep func(body []byte) bool
 }
 
 // maxRecordDefault caps one RPC record. NFSv3 WRITE is the only procedure
@@ -312,6 +334,14 @@ type Server struct {
 	//
 	// Set it before Serve.
 	ErrorLog *log.Logger
+
+	// ReplyCache is the duplicate request cache of the procedures each
+	// [Program] lists in Cached. Nil means one with the default limits, made
+	// on first use; a cache made with a negative Entries disables it.
+	//
+	// Set it before Serve.
+	ReplyCache *ReplyCache
+	drc        atomic.Pointer[ReplyCache] // the default one, when ReplyCache is nil
 
 	mu       sync.Mutex
 	programs map[uint64]*Program
@@ -1132,6 +1162,11 @@ func (s *Server) handleUpTo(req, res []byte, remote net.Addr, state *tls.Connect
 
 	encodeAccepted(e, h.xid, stSuccess, verf)
 	results := e.Len()
+	var key *drcKey // the call's key in the duplicate request cache (drc.go)
+	if prog.Cached[h.proc] && admits(prog, h, principal, state, d, remote) {
+		k := drcKeyOf(h, principal, state, d, remote)
+		key = &k
+	}
 	if later != nil {
 		// Everything above ran in the connection's reader, in arrival order:
 		// decoding, authentication (an Authenticator keeps per-context state
@@ -1141,12 +1176,12 @@ func (s *Server) handleUpTo(req, res []byte, remote net.Addr, state *tls.Connect
 			later.span, later.ranged = r(*d)
 		}
 		later.run = func() []byte {
-			out, _, _ := s.execute(proc, h, principal, d, e, remote, state, verf, wrap, base, results)
+			out, _, _ := s.executeOnce(key, prog.Keep, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
 			return out
 		}
 		return nil, false, nil
 	}
-	return s.execute(proc, h, principal, d, e, remote, state, verf, wrap, base, results)
+	return s.executeOnce(key, prog.Keep, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
 }
 
 // deferred is what handle leaves for the caller when asked to stop short of
@@ -1165,6 +1200,12 @@ func (s *Server) execute(proc Proc, h callHeader, principal string, d *xdr.Decod
 		Cred: h.cred, Principal: principal, Args: d, Res: e, Remote: remote,
 		TLS: state,
 	})
+	return s.finishReply(st, h, e, verf, wrap, base, results)
+}
+
+// finishReply finishes the reply of a procedure that answered st, with its
+// results (if any) after the header at results.
+func (s *Server) finishReply(st Status, h callHeader, e *xdr.Encoder, verf Auth, wrap func([]byte) []byte, base, results int) ([]byte, bool, error) {
 	if st != StatusSuccess {
 		// Rewind past whatever the procedure had already written. The header
 		// is fixed-size and identical for every accept_stat, so re-encoding
