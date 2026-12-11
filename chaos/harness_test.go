@@ -44,37 +44,11 @@ func size(ci, nightly int) int {
 // Entries are per SUB-CASE ("<invariant>/<operation>/<kind>"), never per
 // invariant: a new failing sub-case of an invariant that already has a known
 // failure must go red, so each known failure is listed by name.
-var knownIssues = knownFor("go-filesystems/nfs#57",
-	"I2-verifier-after-error/writeat",
-	"I2-verifier-after-error/sync",
-	"I2-verifier-after-error/close",
-).merge(knownFor("go-filesystems/nfs#56",
-	"I5-dup-sequential/CREATE/reply",
-	"I5-dup-sequential/MKDIR/reply",
-	"I5-dup-sequential/SYMLINK/reply",
-	"I5-dup-sequential/LINK/reply",
-	"I5-dup-sequential/REMOVE/reply",
-	"I5-dup-sequential/RMDIR/reply",
-	"I5-dup-sequential/RENAME/reply",
-	"I5-dup-sequential/SETATTR size/reply",
-	"I5-dup-sequential/SETATTR size/clobber",
-	"I5-dup-sequential/WRITE/reply",
-	"I5-dup-sequential/WRITE/clobber",
-	"I5-dup-inprogress/CREATE/same connection/identical",
-	"I5-dup-inprogress/CREATE/second connection/identical",
-	"I5-dup-inprogress/REMOVE/same connection/identical",
-	"I5-dup-inprogress/REMOVE/second connection/identical",
-	"I5-dup-inprogress/RENAME/same connection/identical",
-	"I5-dup-inprogress/RENAME/second connection/identical",
-	"I5-dup-inprogress/WRITE extending/same connection/ran-once",
-	"I5-dup-inprogress/WRITE extending/same connection/identical",
-	"I5-dup-inprogress/WRITE extending/second connection/ran-once",
-	"I5-dup-inprogress/WRITE extending/second connection/identical",
-	"I5-dup-inprogress/SETATTR size/same connection/ran-once",
-	"I5-dup-inprogress/SETATTR size/same connection/identical",
-	"I5-dup-inprogress/SETATTR size/second connection/ran-once",
-	"I5-dup-inprogress/SETATTR size/second connection/identical",
-))
+//
+// It is empty: I2 (go-filesystems/nfs#57) and I5 (go-filesystems/nfs#56)
+// were its last entries. A new one is added as
+// known{}.merge(knownFor("<owner/repo#N>", "<id>", ...)).
+var knownIssues = known{}
 
 type known map[string]string
 
