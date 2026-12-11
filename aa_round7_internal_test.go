@@ -386,6 +386,7 @@ func TestJukeboxIsProducedOnlyWhereItIsBounded(t *testing.T) {
 		"objectOf":       1, // the identity read, through bound
 		"rediscoverSt":   2, // the walk's own verdict (its entries are bounded), and the replay an eviction already had its extra walk for (bounded by jukeboxBounded, keyed by the handle)
 		"jukeboxBounded": 1, // the dispatcher wrapper
+		"keepAnswer":     1, // a reader, not a producer: the reply cache does not keep a JUKEBOX answer
 	}
 	got := map[string]int{}
 	for _, name := range sourceFiles(t) {

@@ -10,6 +10,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-filesystems/inflight"
@@ -94,6 +95,11 @@ type export struct {
 // The zero value is not usable; call [New].
 type Server struct {
 	handles *handleStore
+	// verfGen counts the writes this Server may have lost (a WriteAt, Sync,
+	// Close or WriteFile that failed, a volume Sync that failed). It is mixed
+	// into the write verifier, so a client holding UNSTABLE data under the old
+	// verifier resends it (RFC 1813 §3.3.7, §3.3.21). See [Server.writeVerf].
+	verfGen atomic.Uint64
 	// transient tracks how long each object has been failing to give an
 	// identity. See [transientWindow].
 	transient transients

@@ -98,16 +98,23 @@ Measured with `-race`, 2026-12-02, on `origin/main` v0.16.0-3.
 | overlapping writers | pass |
 | fragmentation (6 layouts, 12k one-byte fragments, never-ending record refused) | pass |
 | I2 after restart | pass |
-| I2 after an I/O error | **FAIL**, known: go-filesystems/nfs#57 |
-| I5 sequential duplicate | **FAIL**, known: go-filesystems/nfs#56 |
-| I5 duplicate while the original runs | **FAIL**, known: go-filesystems/nfs#56 |
+| I2 after an I/O error | **FAIL** until the write verifier changed after a lost write (go-filesystems/nfs#57); pass since |
+| I5 sequential duplicate | **FAIL** until the duplicate request cache (go-filesystems/nfs#56); pass since |
+| I5 duplicate while the original runs | **FAIL** until the duplicate request cache (go-filesystems/nfs#56); pass since |
 | medium faults (ENOSPC, EIO, short write, sync fail, close fail never acknowledged; integrity under faults) | pass |
 | M1, R1 | pass |
 
-Details of the I5 failures: CREATE, MKDIR, SYMLINK and LINK repeat with EXIST;
-REMOVE, RMDIR and RENAME repeat with NOENT; SETATTR (size) and WRITE replies
-are not byte-identical; with the original still running, RENAME, an extending
-WRITE and SETATTR size execute twice. MKNOD answers NOTSUPP and is not judged.
+Details of the I5 failures before the cache: CREATE, MKDIR, SYMLINK and LINK
+repeated with EXIST; REMOVE, RMDIR and RENAME repeated with NOENT; SETATTR
+(size) and WRITE replies were not byte-identical; with the original still
+running, RENAME, an extending WRITE and SETATTR size executed twice. MKNOD
+answers NOTSUPP and is not judged.
+
+On darwin, `TestSigkillWhileWritesAreInFlight`,
+`TestPowerCutLosesUncommittedBatchesAndTheClientResends` and
+`TestI2VerifierAfterRestart` fail with NFS3ERR_STALE after a restart: the
+handles of the file system under test do not survive a restart there (osfs
+`Identity` is Linux-only). CI runs on Linux.
 
 ## Known failures
 
@@ -117,8 +124,9 @@ and the failure is visible in the log); one that is not listed fails; one that
 is listed and passes fails with "remove it from knownIssues", so the list
 cannot rot. `CHAOS_STRICT=1` turns the skips into failures. Known entries are
 per sub-case (for example one I5 operation), so a fix removes exactly its own
-entry; compare failure labels, not counts. CI runs the strict form in a
-non-required job (`chaos-strict`) and keeps its verdict table as an artifact.
+entry; compare failure labels, not counts. The list is empty since
+go-filesystems/nfs#56 and #57 were fixed. CI runs the strict form in a
+required job (`chaos-strict`) and keeps its verdict table as an artifact.
 
 ## Sizes and bounds
 
