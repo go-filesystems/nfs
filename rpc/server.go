@@ -117,6 +117,22 @@ type Program struct {
 	// call did. A retransmission of such a call is answered what the first
 	// copy was answered.
 	Cached map[uint32]bool
+	// Admit, when set, judges a call of a Cached procedure before the cache
+	// is consulted. A call it refuses runs uncached, so the procedure itself
+	// answers it (with its own refusal). The cache answers a retransmission
+	// without running anything, so a per-call authorisation that the
+	// procedure would have made must be made here, or a caller the server
+	// refuses now could be given an answer made for an earlier caller. Admit
+	// is given a COPY of the decoder positioned at the arguments; it must
+	// not write results, and must be safe for concurrent use.
+	Admit func(c *Call) bool
+	// Keep, when set, says whether the successful answer body of a Cached
+	// procedure is kept. An answer that tells the client to try again later
+	// (NFS3ERR_JUKEBOX) must not be: the client retries with the SAME xid, and
+	// a kept answer would be replayed to every retry without the procedure
+	// ever running again. An answer not kept is forgotten, and a copy waiting
+	// for it runs the procedure itself.
+	Keep func(body []byte) bool
 }
 
 // maxRecordDefault caps one RPC record. NFSv3 WRITE is the only procedure
@@ -1147,7 +1163,7 @@ func (s *Server) handleUpTo(req, res []byte, remote net.Addr, state *tls.Connect
 	encodeAccepted(e, h.xid, stSuccess, verf)
 	results := e.Len()
 	var key *drcKey // the call's key in the duplicate request cache (drc.go)
-	if prog.Cached[h.proc] {
+	if prog.Cached[h.proc] && admits(prog, h, principal, state, d, remote) {
 		k := drcKeyOf(h, principal, state, d, remote)
 		key = &k
 	}
@@ -1160,12 +1176,12 @@ func (s *Server) handleUpTo(req, res []byte, remote net.Addr, state *tls.Connect
 			later.span, later.ranged = r(*d)
 		}
 		later.run = func() []byte {
-			out, _, _ := s.executeOnce(key, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
+			out, _, _ := s.executeOnce(key, prog.Keep, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
 			return out
 		}
 		return nil, false, nil
 	}
-	return s.executeOnce(key, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
+	return s.executeOnce(key, prog.Keep, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
 }
 
 // deferred is what handle leaves for the caller when asked to stop short of

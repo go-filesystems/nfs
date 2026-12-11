@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"github.com/go-filesystems/nfs/xdr"
 )
@@ -28,10 +29,17 @@ import (
 // with that answer instead of running the procedure again. A retransmission that
 // arrives while the first copy still runs (on another connection: on one
 // connection, calls with no range run one after the other) waits for it and
-// gets the same answer. The Linux server keys its cache the same way
-// (fs/nfsd/nfscache.c: xid, procedure, version, client address, length and a
-// checksum of the first bytes of the arguments); the port is left out because a
-// client that reconnects comes back from another one.
+// gets the same answer. The Linux server keys its cache on the xid, procedure,
+// version, transport, the client's address AND port, the length and a checksum
+// of the first bytes of the arguments (fs/nfsd/nfscache.c,
+// nfsd_cache_key_cmp); it does not hash the credential. This cache differs on
+// both: the port is left out, because a client that reconnects comes back from
+// another one, and the credential and proven principal are in, so that an
+// answer is never replayed to another caller behind the same address.
+//
+// An answer is kept for at most [ReplyCacheLimits.MaxAge] after the call was
+// answered, and a hit does not make it younger (Linux: RC_EXPIRE, 120 s). An
+// answer that asks the client to try again ([Program.Keep]) is not kept.
 //
 // What is kept is the procedure's own accept status and result bytes, before
 // any RPCSEC_GSS wrapping: the reply is encoded again around them with the xid
@@ -49,11 +57,16 @@ import (
 // Defaults of [ReplyCacheLimits].
 const (
 	// DefaultReplyCacheEntries is the most answers kept. The Linux server keeps
-	// at least 1024 and scales with memory; 4096 answers of a few hundred bytes
-	// is a megabyte or two.
+	// at least 1024 and scales with memory.
 	DefaultReplyCacheEntries = 4096
-	// DefaultReplyCacheBytes bounds the bytes the kept answers hold.
+	// DefaultReplyCacheBytes bounds the memory the kept answers hold: each is
+	// charged its bytes and drcOverhead, so 4096 answers of a few hundred
+	// bytes reach this bound before the bound on entries.
 	DefaultReplyCacheBytes = 4 << 20
+	// DefaultReplyCacheMaxAge is how long an answer is kept after its call was
+	// answered: Linux's RC_EXPIRE. A client retransmits within its timeout
+	// (60 s at most for Linux, timeo=600), long before that.
+	DefaultReplyCacheMaxAge = 120 * time.Second
 	// DefaultReplyCachePerClient is the most answers kept for one client
 	// address: a quarter of the cache, so that four busy clients share it and
 	// one cannot take it all.
@@ -69,9 +82,12 @@ const (
 // are in it; hashing a megabyte for every WRITE would cost more than it tells.
 const drcSumBytes = 4096
 
-// drcOverhead is what one entry is charged on top of its answer: the key, the
-// entry and its list elements.
-const drcOverhead = 256
+// drcOverhead is what one entry is charged on top of the capacity of its
+// answer: the key and its map slot, the entry, its channel, its two list
+// elements, and the state of its client (an entry per client is the worst
+// case). Measured with the heap, not with the cache's own counters, by
+// TestTheChargeCoversWhatAnEntryHolds: about 730 bytes on 64-bit platforms.
+const drcOverhead = 1024
 
 // ReplyCacheLimits bounds a [ReplyCache]. A zero field means its default.
 type ReplyCacheLimits struct {
@@ -87,6 +103,9 @@ type ReplyCacheLimits struct {
 	// MaxReply is the largest answer kept; a larger one is answered and
 	// forgotten.
 	MaxReply int
+	// MaxAge is how long an answer is kept after its call was answered; a
+	// retransmission found later runs again. A hit does not make it younger.
+	MaxAge time.Duration
 }
 
 // ReplyCache is a duplicate request cache: see the comment at the top of
@@ -97,6 +116,8 @@ type ReplyCache struct {
 	entries, perClient   int
 	maxReply             int
 	maxBytes             int64
+	maxAge               time.Duration
+	now                  func() time.Time // time.Now; a test's clock
 	mu                   sync.Mutex
 	m                    map[drcKey]*drcEntry
 	lru                  list.List // completed entries, oldest first
@@ -142,6 +163,7 @@ type drcEntry struct {
 	kept bool
 	st   Status
 	body []byte
+	at   time.Time     // when the answer was recorded
 	all  *list.Element // in ReplyCache.lru
 	own  *list.Element // in its client's lru
 }
@@ -154,11 +176,16 @@ func NewReplyCache(l ReplyCacheLimits) *ReplyCache {
 		perClient: orDefault(l.PerClient, DefaultReplyCachePerClient),
 		maxReply:  orDefault(l.MaxReply, DefaultReplyCacheMaxReply),
 		maxBytes:  l.Bytes,
+		maxAge:    l.MaxAge,
+		now:       time.Now,
 		m:         map[drcKey]*drcEntry{},
 		clients:   map[drcClient]*drcClientState{},
 	}
 	if c.maxBytes <= 0 {
 		c.maxBytes = DefaultReplyCacheBytes
+	}
+	if c.maxAge <= 0 {
+		c.maxAge = DefaultReplyCacheMaxAge
 	}
 	// An answer the byte bound can never hold is not kept at all.
 	if int64(c.maxReply)+drcOverhead > c.maxBytes {
@@ -203,8 +230,14 @@ func (c *ReplyCache) begin(k drcKey) (*drcEntry, drcRole) {
 	if ent, ok := c.m[k]; ok {
 		select {
 		case <-ent.done:
+			if c.now().Sub(ent.at) >= c.maxAge {
+				// Too old to be a retransmission: the call is run again.
+				c.drop(ent)
+				break
+			}
 			c.hits++
-			// Recently used: it moves to the end of both lists.
+			// Recently used: it moves to the end of both lists. Its age
+			// stays what it is.
 			c.lru.MoveToBack(ent.all)
 			c.clients[k.client].lru.MoveToBack(ent.own)
 			return ent, drcHit
@@ -248,7 +281,7 @@ func (c *ReplyCache) drop(ent *drcEntry) {
 	c.lru.Remove(ent.all)
 	cs := c.clients[ent.key.client]
 	cs.lru.Remove(ent.own)
-	c.bytes -= int64(len(ent.body)) + drcOverhead
+	c.bytes -= chargeOf(ent.body)
 	c.forgetClient(ent.key.client, cs)
 }
 
@@ -269,17 +302,28 @@ func (c *ReplyCache) finish(ent *drcEntry, st Status, body []byte) {
 		c.release(ent)
 		return
 	}
-	charge := int64(len(body)) + drcOverhead
+	kept := append([]byte(nil), body...)
+	charge := chargeOf(kept)
+	if charge > c.maxBytes {
+		// MaxReply fits the bound, but the size class it is rounded to may not.
+		c.release(ent)
+		return
+	}
 	for c.bytes+charge > c.maxBytes && c.evict(c.lru.Front()) {
 	}
-	ent.kept, ent.st, ent.body = true, st, append([]byte(nil), body...)
+	ent.kept, ent.st, ent.body, ent.at = true, st, kept, c.now()
 	ent.all = c.lru.PushBack(ent)
 	ent.own = c.clients[ent.key.client].lru.PushBack(ent)
 	c.bytes += charge
 }
 
-// abandon gives up the entry of a call that has no answer (it panicked): its
-// waiters ask again, and one of them runs it.
+// chargeOf is what an entry holding body is charged against the byte bound:
+// the capacity append gave it (the allocator's size class) and drcOverhead.
+func chargeOf(body []byte) int64 { return int64(cap(body)) + drcOverhead }
+
+// abandon gives up the entry of a call that has no answer (it panicked) or an
+// answer not kept ([Program.Keep]): its waiters ask again, and one of them
+// runs it.
 func (c *ReplyCache) abandon(ent *drcEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -306,6 +350,18 @@ func clientOf(a net.Addr) drcClient {
 		return drcClient{}
 	}
 	return drcClient{other: a.Network() + " " + a.String()}
+}
+
+// admits is [Program.Admit] for a call: true when the program has none.
+func admits(prog *Program, h callHeader, principal string, state *tls.ConnectionState, args *xdr.Decoder, remote net.Addr) bool {
+	if prog.Admit == nil {
+		return true
+	}
+	d := *args // a copy: the procedure decodes the original
+	return prog.Admit(&Call{
+		XID: h.xid, Prog: h.prog, Vers: h.vers, Proc: h.proc,
+		Cred: h.cred, Principal: principal, Args: &d, Remote: remote, TLS: state,
+	})
 }
 
 // drcKeyOf is the key of a call: who sent it (the client address, the
@@ -362,7 +418,7 @@ func (s *Server) replyCache() *ReplyCache {
 // executeOnce is execute under the duplicate request cache when k is not nil:
 // the procedure runs once per key, and every copy of the call is answered what
 // that run answered.
-func (s *Server) executeOnce(k *drcKey, proc Proc, h callHeader, principal string, d *xdr.Decoder, e *xdr.Encoder,
+func (s *Server) executeOnce(k *drcKey, keep func([]byte) bool, proc Proc, h callHeader, principal string, d *xdr.Decoder, e *xdr.Encoder,
 	remote net.Addr, state *tls.ConnectionState, verf Auth, wrap func([]byte) []byte, base, results int) ([]byte, bool, error) {
 	if k == nil {
 		return s.execute(proc, h, principal, d, e, remote, state, verf, wrap, base, results)
@@ -385,13 +441,14 @@ func (s *Server) executeOnce(k *drcKey, proc Proc, h callHeader, principal strin
 			}
 			return s.finishReply(ent.st, h, e, verf, wrap, base, results)
 		}
-		return s.runOwner(c, ent, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
+		return s.runOwner(c, ent, keep, proc, h, principal, d, e, remote, state, verf, wrap, base, results)
 	}
 }
 
-// runOwner runs the call that made ent and records its answer. A panic out of
-// it (invoke answers a procedure's own) gives the entry up before it goes on.
-func (s *Server) runOwner(c *ReplyCache, ent *drcEntry, proc Proc, h callHeader, principal string, d *xdr.Decoder, e *xdr.Encoder,
+// runOwner runs the call that made ent and records its answer, unless keep
+// refuses it. A panic out of it (invoke answers a procedure's own) gives the
+// entry up before it goes on.
+func (s *Server) runOwner(c *ReplyCache, ent *drcEntry, keep func([]byte) bool, proc Proc, h callHeader, principal string, d *xdr.Decoder, e *xdr.Encoder,
 	remote net.Addr, state *tls.ConnectionState, verf Auth, wrap func([]byte) []byte, base, results int) ([]byte, bool, error) {
 	finished := false
 	defer func() {
@@ -408,7 +465,11 @@ func (s *Server) runOwner(c *ReplyCache, ent *drcEntry, proc Proc, h callHeader,
 	if st == StatusSuccess {
 		body = e.Bytes()[results:]
 	}
-	c.finish(ent, st, body)
 	finished = true
+	if st == StatusSuccess && keep != nil && !keep(body) {
+		c.abandon(ent)
+	} else {
+		c.finish(ent, st, body)
+	}
 	return s.finishReply(st, h, e, verf, wrap, base, results)
 }

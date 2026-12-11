@@ -194,6 +194,9 @@ func put(t *testing.T, c *ReplyCache, k drcKey, n int) {
 	c.finish(ent, StatusSuccess, make([]byte, n))
 }
 
+// charged is what an answer n bytes long is charged once kept.
+func charged(n int) int64 { return chargeOf(append([]byte(nil), make([]byte, n)...)) }
+
 func has(c *ReplyCache, k drcKey) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -214,7 +217,7 @@ func TestAClientEvictsItsOwnOldestAnswer(t *testing.T) {
 	if !has(c, dkey("10.0.0.1", 1)) || has(c, dkey("10.0.0.1", 2)) || !has(c, dkey("10.0.0.2", 1)) {
 		t.Fatal("the client's least recently used answer was not the one evicted")
 	}
-	if st := c.Stats(); st.Entries != 3 || st.Bytes != 3*(4+drcOverhead) {
+	if st := c.Stats(); st.Entries != 3 || st.Bytes != 3*charged(4) {
 		t.Fatalf("stats = %+v", st)
 	}
 }
@@ -257,14 +260,14 @@ func TestCallsInProgressAreNeverEvicted(t *testing.T) {
 }
 
 func TestTheByteBoundEvictsTheOldestAnswers(t *testing.T) {
-	c := NewReplyCache(ReplyCacheLimits{Bytes: 2 * (100 + drcOverhead)})
+	c := NewReplyCache(ReplyCacheLimits{Bytes: 2 * charged(100)})
 	put(t, c, dkey("10.0.0.1", 1), 100)
 	put(t, c, dkey("10.0.0.2", 1), 100)
 	put(t, c, dkey("10.0.0.3", 1), 100)
 	if has(c, dkey("10.0.0.1", 1)) {
 		t.Fatal("the oldest answer was kept past the byte bound")
 	}
-	if st := c.Stats(); st.Bytes != 2*(100+drcOverhead) || st.Entries != 2 {
+	if st := c.Stats(); st.Bytes != 2*charged(100) || st.Entries != 2 {
 		t.Fatalf("stats = %+v", st)
 	}
 }
@@ -298,7 +301,7 @@ func TestAnAbandonedCallIsRunByItsWaiter(t *testing.T) {
 	got := make(chan []byte, 1)
 	go func() {
 		e := xdr.NewEncoder(nil)
-		out, _, _ := s.executeOnce(&k, counter(&runs, StatusSuccess), callHeader{xid: 1}, "",
+		out, _, _ := s.executeOnce(&k, nil, counter(&runs, StatusSuccess), callHeader{xid: 1}, "",
 			xdr.NewDecoder(nil), e, nil, nil, authNone, nil, 0, 0)
 		got <- out
 	}()
@@ -331,7 +334,7 @@ func TestACallThatNeverReturnsGivesItsEntryUp(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		// runtime.Goexit is not a panic: invoke does not stop it.
-		s.executeOnce(&k, func(*Call) Status { runtime.Goexit(); return StatusSuccess }, callHeader{xid: 1}, "",
+		s.executeOnce(&k, nil, func(*Call) Status { runtime.Goexit(); return StatusSuccess }, callHeader{xid: 1}, "",
 			xdr.NewDecoder(nil), xdr.NewEncoder(nil), nil, nil, authNone, nil, 0, 0)
 	}()
 	wg.Wait()

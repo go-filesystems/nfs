@@ -911,6 +911,12 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		// What an UNSTABLE WRITE left in the driver (see procWrite) goes to the
 		// medium now: a client that was told "committed" must be right.
 		syncErr = vs.Sync()
+		if syncErr != nil {
+			// The verifier changes before the lock is released: a COMMIT
+			// that takes the lock next must not answer OK with the old
+			// verifier over the very writes this Sync just lost.
+			s.writeLost()
+		}
 	}
 	s.unlockFS(c)
 	if aSt != StatusOK {
@@ -918,7 +924,6 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		return rpc.StatusSuccess
 	}
 	if syncErr != nil {
-		s.writeLost()
 		wccFail(c.Res, StatusIO, a, StatusOK)
 		return rpc.StatusSuccess
 	}
