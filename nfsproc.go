@@ -108,7 +108,62 @@ func (s *Server) nfsProgram() *rpc.Program {
 		Ranges: map[uint32]func(xdr.Decoder) (inflight.Span, bool){
 			procRead: readRange,
 		},
+		// The procedures a retransmission must not run twice (RFC 1813
+		// §4.5, the duplicate request cache): run again, they answer an error
+		// the first copy did not (CREATE EXCL, REMOVE, RENAME...) or undo a
+		// later call (SETATTR, WRITE).
+		Cached: map[uint32]bool{
+			procSetAttr: true, procWrite: true, procCreate: true,
+			procMkdir: true, procSymlink: true, procMknod: true,
+			procRemove: true, procRmdir: true, procRename: true,
+			procLink: true,
+		},
+		// A retransmission is answered from the cache without running the
+		// procedure, so the export gates the procedure would judge are
+		// judged first: AllowCall is called on EVERY operation, a replayed
+		// answer included.
+		Admit: s.admitCached,
+		// NFS3ERR_JUKEBOX asks the client to send the call again later, and
+		// the Linux client does so with the SAME xid (nfs3_async_handle_jukebox
+		// restarts the rpc_rqst it holds): a kept JUKEBOX would be replayed to
+		// every retry, the procedure would never run again, and the window that
+		// turns a lasting JUKEBOX into IO (transient.go) would never close.
+		Keep: keepAnswer,
 	}
+}
+
+// keepAnswer is the NFS program's [rpc.Program.Keep]: every answer but
+// NFS3ERR_JUKEBOX. Every NFSv3 result begins with its nfsstat3.
+func keepAnswer(body []byte) bool {
+	return len(body) < 4 || Status(binary.BigEndian.Uint32(body)) != StatusJukebox
+}
+
+// admitCached is the NFS program's [rpc.Program.Admit]: whether the caller may
+// change the export of every handle a cached call names (a RENAME names two
+// directories, a LINK a file and a directory). A call it refuses runs
+// uncached, and the procedure answers it its own refusal (ACCES, ROFS) or,
+// for a handle that does not resolve, its own BADHANDLE or STALE.
+func (s *Server) admitCached(c *rpc.Call) bool {
+	if !s.mayWriteHandle(c) {
+		return false
+	}
+	switch c.Proc {
+	case procRename:
+		_, err := c.Args.String()
+		return err == nil && s.mayWriteHandle(c)
+	case procLink:
+		return s.mayWriteHandle(c)
+	}
+	return true
+}
+
+// mayWriteHandle decodes the next handle of c's arguments and reports
+// whether the caller may change the export it names.
+func (s *Server) mayWriteHandle(c *rpc.Call) bool {
+	h, err := c.Args.Opaque()
+	k, _, stale, ok := s.handles.Resolve(h)
+	e := s.exportByID(k.export)
+	return err == nil && (ok || stale) && e != nil && s.mayWrite(c, e)
 }
 
 // jukeboxBounded wraps a procedure so that NFS3ERR_JUKEBOX leaves the server

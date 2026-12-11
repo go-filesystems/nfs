@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- Duplicate request cache (go-filesystems/nfs#56): a retransmitted SETATTR,
+  WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME or LINK is
+  answered the first answer and does not run again, also over a new
+  connection and while the first copy still runs. Bounded in entries, bytes
+  and entries per client address. New API: `rpc.Program.Cached`,
+  `rpc.Server.ReplyCache`, `rpc.ReplyCache`, `rpc.NewReplyCache`,
+  `rpc.ReplyCacheLimits`, `rpc.ReplyCacheStats`, `xdr.Decoder.Rest`.
+- The write verifier changes after a failed WriteAt, Sync, Close, volume Sync
+  or COMMIT (go-filesystems/nfs#57), so a client resends UNSTABLE data the
+  server may have lost.
+- The chaos harness has no known failure left; its strict lane is required.
+
 ## v0.19.0
 
 - Added `HandleState`, `NewHandleState` and `Server.SetHandleState`: successive

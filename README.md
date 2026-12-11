@@ -111,6 +111,28 @@ TCP for v3), rpcbind registration (it needs privileged port 111 — the one
 thing this module exists to avoid), NLM byte-range locking (mount with
 `nolock`), and RPCSEC_GSS.
 
+### Retransmissions and the write verifier
+
+A client that hears nothing sends a call again with the same xid, often over a
+new connection. SETATTR, WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR,
+RENAME and LINK must not run twice for one call (a REMOVE run again answers
+`NFS3ERR_NOENT`; a WRITE run again can put back bytes a later WRITE replaced),
+so the server keeps a **duplicate request cache** (RFC 1813 §4.5), keyed like
+the Linux server's: client address (not the port), xid, procedure, credential,
+and the length and a SHA-256 of the first 4 KiB of the arguments. A
+retransmission is answered the first answer, byte for byte, and one that
+arrives while the first copy still runs waits for it. The cache is bounded in
+entries (4096), bytes (4 MiB) and entries per client address (1024), never
+evicts a call in progress, and runs a call it has no room for uncached
+(`rpc.Server.ReplyCache`, `rpc.NewReplyCache`, `rpc.ReplyCacheLimits`; a
+negative `Entries` disables it). Like every server's, it lives in memory: a
+restart forgets it.
+
+The WRITE/COMMIT verifier changes on every restart and **after every write
+that may have lost data**: a failed WriteAt, Sync, Close, volume Sync or
+COMMIT. A client holding UNSTABLE data then sees a new verifier at its next
+COMMIT and sends that data again (RFC 1813 §3.3.7, §3.3.21).
+
 ## File handles
 
 64 opaque bytes is the hardest design question in an NFS server, so the choice

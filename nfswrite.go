@@ -20,13 +20,26 @@ import (
 // risk, but the field must still change across restarts to stay truthful. It
 // is derived from the handle store's epoch, which is exactly "this process
 // instance".
+//
+// It also changes after every write this instance may have lost: a WriteAt,
+// Sync, Close or WriteFile that failed, or a volume Sync that failed, may have
+// dropped data an earlier UNSTABLE WRITE left in the driver, and a COMMIT that
+// answered the old verifier would tell the client that data is safe (RFC 1813
+// §3.3.7: the verifier changes whenever uncommitted data may be lost). The
+// generation is multiplied by an odd constant, so each generation of one epoch
+// gives a different verifier.
 func (s *Server) writeVerf() []byte {
+	v := s.handles.epoch + s.verfGen.Load()*0x9e3779b97f4a7c15
 	var b [8]byte
 	for i := range 8 {
-		b[i] = byte(s.handles.epoch >> (56 - 8*i))
+		b[i] = byte(v >> (56 - 8*i))
 	}
 	return b[:]
 }
+
+// writeLost records a write that may have lost data: the next verifier differs
+// from every one handed out before it.
+func (s *Server) writeLost() { s.verfGen.Add(1) }
 
 // volumeSyncer is a Filesystem that can be asked to put everything it has
 // accepted on its backing store: (*hfsplus.Volume).Sync is one. WRITE and COMMIT
@@ -336,6 +349,7 @@ func (s *Server) procWrite(c *rpc.Call) rpc.Status {
 		if stable == writeUnstable {
 			committed = writeUnstable
 		} else if err := vs.Sync(); err != nil {
+			s.writeLost()
 			wccFail(c.Res, StatusIO, before, StatusOK)
 			return rpc.StatusSuccess
 		}
@@ -396,6 +410,7 @@ func (s *Server) writeAt(e *export, path string, off uint64, data []byte, perm o
 			// buffered could not be flushed, and swallowing it would let the
 			// server answer FILE_SYNC for bytes that never landed.
 			if _, err := w.WriteAt(data, int64(off)); err != nil {
+				s.writeLost()
 				f.Close()
 				return statusFor(err, StatusIO), false
 			}
@@ -403,10 +418,12 @@ func (s *Server) writeAt(e *export, path string, off uint64, data []byte, perm o
 			// with is a claim the driver has actually been asked to honour.
 			// NFSv3 §3.21 lets a server promise stability only if it can.
 			if err := w.Sync(); err != nil {
+				s.writeLost()
 				f.Close()
 				return statusFor(err, StatusIO), false
 			}
 			if err := f.Close(); err != nil {
+				s.writeLost()
 				return statusFor(err, StatusIO), false
 			}
 			return StatusOK, false
@@ -440,6 +457,7 @@ func (s *Server) writeAt(e *export, path string, off uint64, data []byte, perm o
 	}
 	copy(cur[off:], data)
 	if err := e.fs.WriteFile(path, cur, perm); err != nil {
+		s.writeLost()
 		return statusFor(err, StatusIO), true
 	}
 	return StatusOK, true
@@ -893,6 +911,12 @@ func (s *Server) procCommit(c *rpc.Call) rpc.Status {
 		// What an UNSTABLE WRITE left in the driver (see procWrite) goes to the
 		// medium now: a client that was told "committed" must be right.
 		syncErr = vs.Sync()
+		if syncErr != nil {
+			// The verifier changes before the lock is released: a COMMIT
+			// that takes the lock next must not answer OK with the old
+			// verifier over the very writes this Sync just lost.
+			s.writeLost()
+		}
 	}
 	s.unlockFS(c)
 	if aSt != StatusOK {
