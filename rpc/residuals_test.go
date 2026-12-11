@@ -1,12 +1,17 @@
 package rpc
 
 import (
+	"bytes"
+	"context"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"os"
 	"testing"
 	"time"
+
+	"github.com/go-filesystems/inflight"
 )
 
 // A reply nobody reads is cut at the first window, not at the IdleTimeout: it
@@ -150,6 +155,158 @@ func TestAReplyHasTheIdleTimeoutAtTheMost(t *testing.T) {
 		t.Fatalf("an empty reply: Write = %d, %v in %d writes; want one", n, err, c.writes)
 	}
 }
+
+// A record that holds bytes takes the room there is for its next fragment,
+// whoever is waiting. It was refused as soon as one record waited: under load
+// somebody always does, so every record of several fragments was dropped with
+// room to spare.
+func TestAChargeThatHoldsBytesGrowsPastAWaiter(t *testing.T) {
+	b := inflight.NewBudget(100000)
+	if !b.TryAcquire(60000) {
+		t.Fatal("an empty budget refused 60000")
+	}
+	ch := &charge{b: b, ctx: context.Background()} // no deadline: a wait is for ever
+	if err := ch.grow(30000); err != nil {
+		t.Fatal(err)
+	}
+	// A waiter for more than the 10000 left.
+	ctx, cancel := context.WithCancel(context.Background())
+	waited := make(chan error, 1)
+	go func() { waited <- b.Acquire(ctx, 50000) }()
+	// It is queued once the budget refuses, to one who holds nothing, a byte
+	// that is free.
+	for deadline := time.Now().Add(10 * time.Second); b.TryAcquire(1); {
+		b.Release(1)
+		if time.Now().After(deadline) {
+			t.Fatal("the waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	done := make(chan error, 1)
+	go func() { done <- ch.grow(30001) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("grow by one byte, 10000 free, behind a waiter = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a charge holding 30000 bytes waits for one more")
+	}
+	if ch.n != 30001 || b.InUse() != 90001 {
+		t.Fatalf("charged %d, budget %d; want 30001 and 90001", ch.n, b.InUse())
+	}
+	// Past the room there is, it is refused, and does not wait.
+	go func() { done <- ch.grow(40001) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, errRecordBudget) {
+			t.Fatalf("grow past the room = %v, want errRecordBudget", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("a charge holding bytes waits for room")
+	}
+	if ch.n != 30001 || b.InUse() != 90001 {
+		t.Fatalf("after the refusal: charged %d, budget %d; want 30001 and 90001", ch.n, b.InUse())
+	}
+	// And the waiter was not robbed of its turn: it is served from what the
+	// holders give back.
+	ch.release()
+	b.Release(60000)
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("the waiter = %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiter was never served")
+	}
+	cancel()
+	if b.InUse() != 50000 {
+		t.Fatalf("the budget holds %d bytes, want the waiter's 50000", b.InUse())
+	}
+}
+
+// A record is charged nothing for the size its mark announces until it has
+// filled the buffer the connection already has.
+func TestAMarkAloneHoldsNothingOfTheBudget(t *testing.T) {
+	emptyLentBuffers()
+	s := &Server{}
+	const size = 1 << 20
+	var hdr [4]byte
+	binary.BigEndian.PutUint32(hdr[:], lastFragment|size)
+	for _, sent := range []int{0, 1, smallBuffer - 1} {
+		ch := roomy()
+		r := io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader(make([]byte, sent)))
+		got, err := s.readRecord(r, make([]byte, 0, smallBuffer), ch)
+		if !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+			t.Fatalf("%d bytes sent: readRecord = %v", sent, err)
+		}
+		if ch.n != 0 || cap(got) != smallBuffer {
+			t.Errorf("%d bytes sent of %d announced: %d charged, a buffer of %d", sent, size, ch.n, cap(got))
+		}
+	}
+	// Once that is filled, the fragment is charged whole, before more is read.
+	ch := roomy()
+	r := io.MultiReader(bytes.NewReader(hdr[:]), bytes.NewReader(make([]byte, smallBuffer)))
+	if _, err := s.readRecord(r, make([]byte, 0, smallBuffer), ch); !errors.Is(err, io.ErrUnexpectedEOF) && !errors.Is(err, io.EOF) {
+		t.Fatalf("readRecord = %v", err)
+	}
+	if ch.n != size {
+		t.Errorf("%d bytes sent of %d announced: %d charged, want the fragment", smallBuffer, size, ch.n)
+	}
+}
+
+// The same on a server: connections that announce a record and send no more
+// than the server keeps for each of them hold nothing of the budget, so they
+// cannot keep the records of others out of it.
+func TestConnectionsThatAnnounceAndStallHoldNothing(t *testing.T) {
+	emptyLentBuffers()
+	const size = 1 << 20
+	s := &Server{MaxRecordBytes: 4*size + smallBuffer, RecordTimeout: 30 * time.Second}
+	addr := rangedServer(t, s, map[uint32]Proc{1: func(*Call) Status { return StatusSuccess }}, nil)
+	b, _ := s.recordBudget()
+	msg := callMsg(7, 2, testProg, testVers, 1, AuthNull, nil, make([]byte, size))
+	rec := oneFragment(msg).Bytes()
+
+	// Sixteen stalled records of a megabyte, on a budget of four.
+	stalled := make([]net.Conn, 16)
+	for i := range stalled {
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+		stalled[i] = c
+		if _, err := c.Write(rec[:4+smallBuffer-1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A whole record is served meanwhile, at once: it waits for nobody.
+	c, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := c.Write(rec); err != nil {
+		t.Fatal(err)
+	}
+	_ = c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadFull(c, hdr4()); err != nil {
+		t.Fatalf("a record that fits, beside connections that stall: %v", err)
+	}
+	waitInUse(t, b, 0)
+	// The stalled ones were being read all along: one more byte each, and
+	// the budget is full of them.
+	for _, c := range stalled {
+		if _, err := c.Write(rec[4+smallBuffer-1 : 4+smallBuffer+1]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	waitFull(t, b, size)
+}
+
+func hdr4() []byte { return make([]byte, 4) }
 
 // countingConn takes every write, and counts them.
 type countingConn struct {

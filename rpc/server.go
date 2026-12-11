@@ -234,7 +234,8 @@ type Server struct {
 	CertPrincipal func(chain []*x509.Certificate) (principal string, ok bool)
 
 	// IdleTimeout closes a connection that has not delivered a complete
-	// record for this long, and bounds how long writing one reply may block.
+	// record for this long, and bounds how long writing one reply may take in
+	// all (each 64 KiB of it must also be taken within RecordTimeout).
 	// Zero means [DefaultIdleTimeout]; a negative value disables it.
 	//
 	// It is also what bounds a client that trickles a record one byte at a
@@ -269,21 +270,24 @@ type Server struct {
 	// Zero or less means [DefaultMaxInFlightTotal]. A call takes its share
 	// before its record is read and gives it back when its reply is written,
 	// so a client that does not read its replies keeps its calls counted, as
-	// it would keep a knfsd thread: close stalled connections (IdleTimeout).
+	// it would keep a knfsd thread -- until RecordTimeout: a connection that
+	// has not taken the next 64 KiB of a reply by then is closed.
 	//
 	// Set it before Serve.
 	MaxInFlightTotal int
 
 	// MaxRecordBytes caps the bytes of record buffers held by calls across
-	// every connection: a call is charged each fragment of its record when
-	// the fragment is announced, once the record outgrows the 8 KiB a
-	// connection keeps, and is credited when it has run (or its record
+	// every connection: a call is charged each fragment of its record, whole,
+	// once the record has filled the 8 KiB a connection keeps -- not on the
+	// size a fragment announces alone, which costs a client four bytes --
+	// and is credited when it has run (or its record
 	// failed, or its connection ended, a panic included). Zero or less means
 	// [DefaultMaxRecordBytes]. A record that holds nothing yet and finds no
 	// room waits, without reading further, so the peer waits in the
 	// transport's window; it is dropped with its connection when
-	// RecordTimeout passes first. A record that already holds a part and
-	// finds no room for its next fragment is dropped at once: it would
+	// RecordTimeout passes first. A record that already holds a part takes
+	// the room there is for its next fragment, whoever is waiting, and is
+	// dropped at once when there is none: it would
 	// otherwise wait for records that wait for it. A record larger than the
 	// whole budget is refused.
 	//
@@ -300,8 +304,10 @@ type Server struct {
 	MaxRecordBytes int64
 
 	// RecordTimeout bounds how long the rest of a record may take once its
-	// first byte has arrived. Zero means [DefaultRecordTimeout]; a negative
-	// value disables it.
+	// first byte has arrived, and how long a client may take over each
+	// 64 KiB of a reply (the whole reply has IdleTimeout at the most). Zero
+	// means [DefaultRecordTimeout]; a negative value disables it, and a reply
+	// then has IdleTimeout whole.
 	//
 	// Set it before Serve.
 	RecordTimeout time.Duration
@@ -379,13 +385,16 @@ type charge struct {
 // grow makes the charge cover a buffer of total bytes. On error the charge is
 // unchanged.
 //
-// Only a charge that holds NOTHING waits for room, until the record's deadline
-// or the server's end. One that holds bytes already and finds no room for
-// more is refused at once: records that each hold a part of the budget and
-// wait for the rest would wait for one another, and all be dropped, where
-// each would have fitted in its turn. So a record is charged a whole fragment
-// when the fragment is announced (see readRecord), and waits at most once,
-// empty-handed.
+// A charge that holds nothing takes its turn: it waits for room, behind
+// whoever waits already, until the record's deadline or the server's end.
+//
+// A charge that holds bytes already takes the room there is, whoever is
+// waiting: it went through the queue once, and refusing it because somebody
+// has queued since would drop a record that fits. When there is no room it
+// is refused at once: records that each hold a part of the budget and wait
+// for the rest would wait for one another, and all be dropped, where each
+// would have fitted in its turn. So a record is charged a whole fragment at a
+// time (see readRecord), and waits at most once, empty-handed.
 func (c *charge) grow(total int) error {
 	n := int64(total) - c.n
 	if n <= 0 {
@@ -395,10 +404,11 @@ func (c *charge) grow(total int) error {
 		// Not even alone: waiting would be waiting for itself.
 		return fmt.Errorf("%w: %w", errRecordBudget, inflight.ErrExceedsBudget)
 	}
-	if !c.b.TryAcquire(n) {
-		if c.n > 0 {
+	if c.n > 0 {
+		if !c.b.TryExtend(n) {
 			return fmt.Errorf("%w: %d bytes held, no room for %d more", errRecordBudget, c.n, n)
 		}
+	} else if !c.b.TryAcquire(n) {
 		ctx := c.ctx
 		if !c.deadline.IsZero() {
 			var cancel context.CancelFunc
@@ -911,8 +921,9 @@ func (s *Server) certPrincipal(st *tls.ConnectionState) string {
 
 // readRecord reassembles one RPC record from its fragments, appending to dst.
 // A record that outgrows dst's own buffer is charged to ch, each fragment in
-// full when it is announced, BEFORE a buffer is made or borrowed for it. ch
-// stays the caller's, error or not: serveConn credits it on every way out.
+// full once the room held is filled, BEFORE a buffer is made or borrowed for
+// it. ch stays the caller's, error or not: serveConn credits it on every way
+// out.
 func (s *Server) readRecord(r io.Reader, dst []byte, ch *charge) ([]byte, error) {
 	limit := s.MaxRecord
 	if limit <= 0 {
@@ -930,35 +941,38 @@ func (s *Server) readRecord(r io.Reader, dst []byte, ch *charge) ([]byte, error)
 		if n > limit-len(dst) {
 			return dst, errRecordTooLarge
 		}
-		if need := len(dst) + n; need > cap(dst) {
-			// The whole fragment is charged when it is announced, before a
-			// byte of it is read or a buffer made for it: from here on the
-			// record asks the budget for nothing it could have to wait for
-			// while holding a part. The buffer itself still grows only as
-			// the bytes arrive, to this size at the most.
-			if err := ch.grow(need); err != nil {
-				return dst, err
-			}
-		}
 		// Read the fragment as it arrives, growing the buffer by steps that
 		// follow what has already been received, never the size the header
-		// announced. A reused buffer with room enough reads the whole
-		// fragment in one go.
+		// announced.
 		for n > 0 {
 			k := n
-			if room := cap(dst) - len(dst); k > room {
+			if room := cap(dst) - len(dst); k > room && room > 0 {
+				// What is held is filled before anything is asked for. The
+				// buffer a record starts in is the connection's own
+				// (smallBuffer), so a record is charged nothing until it has
+				// sent that much: charged on its mark alone, four bytes held
+				// a whole record's share of the budget for RecordTimeout,
+				// and a few dozen connections all of it.
+				k = room
+			} else if k > room {
+				// Then the whole fragment is charged, before another byte of
+				// it is read or a buffer made for it: from here on the
+				// record asks the budget for nothing it could have to wait
+				// for while holding a part. The buffer itself still grows
+				// only as the bytes arrive, to this size at the most.
+				need := len(dst) + n
+				if err := ch.grow(need); err != nil {
+					return dst, err
+				}
 				// A buffer a finished call gave back, when one fits the whole
 				// fragment: memory that already exists, so not an allocation
 				// the client asked for by announcing a size. One much larger
 				// than the fragment is left alone: the call is charged what
 				// it holds, not what it uses.
-				need := len(dst) + n
 				if b := borrow(need); b != nil && cap(b) <= need+need/8 && ch.grow(cap(b)) == nil {
 					dst = append(b, dst...)
-				} else if giveBack(b); room > 0 {
-					// What is held is filled before more is asked for.
-					k = room
 				} else {
+					giveBack(b)
 					// Otherwise a new buffer of exactly what has arrived and
 					// as much again (at least readChunk), and never more than
 					// the fragment needs: append's own growth would round
