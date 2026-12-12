@@ -16,6 +16,6 @@ require (
 )
 
 require (
-	github.com/go-filesystems/inflight v0.7.0 // indirect
+	github.com/go-filesystems/inflight v0.8.0 // indirect
 	golang.org/x/sys v0.50.0 // indirect
 )
