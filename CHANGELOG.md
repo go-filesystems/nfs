@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Record budget (go-filesystems/nfs#73): a record of up to 8 KiB is not
+  charged to `MaxRecordBytes`; once it outgrows that, the whole record (those
+  8 KiB included) is charged, one whole fragment at a time, before its buffer
+  is made. A record that already holds a part takes the room there is, ahead
+  of waiters, and is dropped at once when there is none, so records holding
+  parts no longer wait for one another.
+- `RecordTimeout` also cuts a slow reply WRITE: a client has that long for
+  each 64 KiB of a reply (the whole reply has the idle timeout at the most);
+  a negative value disables it.
+- Dependency: `github.com/go-filesystems/inflight` v0.7.0 to v0.8.0.
+
 - Duplicate request cache (go-filesystems/nfs#56): a retransmitted SETATTR,
   WRITE, CREATE, MKDIR, SYMLINK, MKNOD, REMOVE, RMDIR, RENAME or LINK is
   answered the first answer and does not run again, also over a new

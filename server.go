@@ -749,7 +749,10 @@ type ConnLimits struct {
 	// before its record is read and gives it back when its reply is written.
 	MaxInFlightTotal int
 	// MaxRecordBytes caps the bytes of record buffers the calls in progress
-	// hold across ALL connections, counted once a record outgrows 8 KiB.
+	// hold across ALL connections. A record of up to 8 KiB (the buffer a
+	// connection keeps) is not counted; once a record outgrows it, the whole
+	// record is charged, those first 8 KiB included, one whole fragment at a
+	// time.
 	// Default [rpc.DefaultMaxRecordBytes] (160 MiB: 128 WRITEs of 1 MiB and a
 	// quarter to spare); zero AND negative mean the default, there is no
 	// "no bound". A record that finds no room waits, unread, and is dropped
@@ -757,7 +760,10 @@ type ConnLimits struct {
 	MaxRecordBytes int64
 	// RecordTimeout bounds how long the rest of a record may take once its
 	// first byte has arrived, the time a call holds its share of the budget
-	// while it is being received. Default [rpc.DefaultRecordTimeout] (30 s).
+	// while it is being received. It also bounds how long a client may take
+	// over each 64 KiB of a reply: a slow reader's reply write is cut too (the
+	// whole reply has the idle timeout at the most). Negative disables it.
+	// Default [rpc.DefaultRecordTimeout] (30 s).
 	RecordTimeout time.Duration
 }
 
