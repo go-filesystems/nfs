@@ -30,7 +30,7 @@ go 1.27.4
 
 require (
 	github.com/go-authn/krb5 v0.5.0
-	github.com/go-filesystems/inflight v0.7.0
+	github.com/go-filesystems/inflight v0.8.0
 	github.com/go-filesystems/interface v0.6.0
 	github.com/jcmturner/gokrb5/v8 v8.4.4
 )
