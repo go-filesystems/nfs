@@ -4,7 +4,6 @@ import (
 	"io"
 	"log"
 	"net"
-	"os"
 	"testing"
 	"time"
 
@@ -12,12 +11,22 @@ import (
 	"github.com/go-filesystems/nfs/xdr"
 )
 
+// unwrapPanics is a driver error whose Unwrap panics, as a typed-nil
+// *fs.PathError does in the field. The panic is explicit rather than a real
+// nil dereference: under qemu-user (the emulated CI lanes) a nil dereference
+// can be reported at a far address, which the Go runtime turns into a fatal
+// "unexpected fault address" past any recover (go-filesystems/nfs#68).
+type unwrapPanics struct{}
+
+func (unwrapPanics) Error() string { return "unwrapPanics" }
+func (unwrapPanics) Unwrap() error { panic("unwrapPanics: Unwrap") }
+
 // A procedure that panics while it holds the filesystem lock must not leave it
-// held. The trigger is a driver whose ReadAt returns a typed-nil
-// *fs.PathError: errors.Is(err, io.EOF) in procRead panics in Unwrap, outside
-// statusFor's recover, with the lock taken. The rpc layer answers SYSTEM_ERR;
-// before the lock was recorded on the call, every later call then blocked on
-// it and Server.Close never returned.
+// held. The trigger is a driver whose ReadAt returns an error whose Unwrap
+// panics: errors.Is(err, io.EOF) in procRead panics outside statusFor's
+// recover, with the lock taken. The rpc layer answers SYSTEM_ERR; before the
+// lock was recorded on the call, every later call then blocked on it and
+// Server.Close never returned.
 func TestPanicInAProcedureReleasesTheFilesystemLock(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -28,7 +37,6 @@ func TestPanicInAProcedureReleasesTheFilesystemLock(t *testing.T) {
 		{"ReadAt window (WithConcurrentReads)", []nfs.ExportOption{nfs.WithConcurrentReads()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var typedNil *os.PathError
 			s, err := nfs.New()
 			if err != nil {
 				t.Fatal(err)
@@ -36,7 +44,7 @@ func TestPanicInAProcedureReleasesTheFilesystemLock(t *testing.T) {
 			if err := s.SetErrorLog(log.New(io.Discard, "", 0)); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.Export("/", &errOpenFS{memFS: fixture(), err: typedNil}, tc.opts...); err != nil {
+			if err := s.Export("/", &errOpenFS{memFS: fixture(), err: unwrapPanics{}}, tc.opts...); err != nil {
 				t.Fatal(err)
 			}
 			ln, err := net.Listen("tcp", "127.0.0.1:0")
