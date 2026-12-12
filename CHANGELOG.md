@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.20.0
 
 - Record budget (go-filesystems/nfs#73): a record of up to 8 KiB is not
   charged to `MaxRecordBytes`; once it outgrows that, the whole record (those
