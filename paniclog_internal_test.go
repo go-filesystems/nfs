@@ -2,7 +2,6 @@ package nfs
 
 import (
 	"bytes"
-	"io/fs"
 	"log"
 	"strings"
 	"testing"
@@ -29,7 +28,7 @@ func capturePanicLog(t *testing.T, now *time.Time) *bytes.Buffer {
 func TestStatusForLogsTheRecoveredPanicRateLimited(t *testing.T) {
 	now := time.Unix(1000, 0)
 	buf := capturePanicLog(t, &now)
-	var hollow *fs.PathError
+	var hollow error = methodsPanic{}
 	for i := 0; i < 5; i++ {
 		if got := statusFor(hollow, StatusIO); got != StatusIO {
 			t.Fatalf("statusFor(hollow) = %v, want the fallback", got)
@@ -89,7 +88,7 @@ func TestDescribePanicPicksTheRightRendering(t *testing.T) {
 		{errorAndStringer{}, "via Error"},
 		{stringerOnly{}, "via String"},
 		{42, "42"},
-		{(*stringerPanics)(nil), "(unprintable value)"},
+		{stringerPanics{}, "(unprintable value)"},
 	} {
 		if got := describePanic(tc.v); got != tc.want {
 			t.Errorf("describePanic(%#v) = %q, want %q", tc.v, got, tc.want)
@@ -97,6 +96,17 @@ func TestDescribePanicPicksTheRightRendering(t *testing.T) {
 	}
 }
 
-type stringerPanics struct{ s string }
+// The panics below are explicit, never a real nil dereference: under qemu-user
+// (the emulated CI lanes) a nil dereference can be reported at a far address,
+// which the Go runtime turns into a fatal "unexpected fault address" past any
+// recover (go-filesystems/nfs#68, run 49034200444).
+type stringerPanics struct{}
 
-func (p *stringerPanics) String() string { return p.s }
+func (stringerPanics) String() string { panic("stringerPanics: String") }
+
+// methodsPanic is a driver error whose every method panics, as a typed-nil
+// *fs.PathError does in the field.
+type methodsPanic struct{}
+
+func (methodsPanic) Error() string { panic("methodsPanic: Error") }
+func (methodsPanic) Unwrap() error { panic("methodsPanic: Unwrap") }
