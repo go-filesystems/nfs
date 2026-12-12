@@ -45,6 +45,17 @@ func (s *Server) unlockFSIO(c *rpc.Call) {
 // which answers SYSTEM_ERR with the original stack, and only the lock is put
 // back on the way. A procedure that returns has released its own locks, so
 // the record is empty and nothing is done.
+//
+// A record that disagrees with the real lock cannot be turned into a logged
+// error, and the unlock below stays as it is: [inflight.FSLock] wraps a
+// sync.RWMutex, whose Unlock of an unlocked mutex is a runtime fatal error
+// (a throw, not a panic: no recover reaches it), and it offers no way to ask
+// whether it is held. A guarded Unlock is therefore not possible, and the
+// disagreement is closed at its source instead: the record is set only after
+// the lock is taken and cleared before it is released, and the one window that
+// leaves the lock (readAt's ReadAt swap) runs no driver code between its
+// transitions and restores itself by defer, so no panic can land between a
+// record and its lock.
 func (s *Server) releasing(p rpc.Proc) rpc.Proc {
 	return func(c *rpc.Call) rpc.Status {
 		defer func() {
