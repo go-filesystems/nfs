@@ -8,13 +8,13 @@ module github.com/go-filesystems/nfs/fat32demo
 // the same day: go-fleettools/landingkit had `example` at 1.27.4 and
 // `example-i18n` still at 1.27.3 — two of three modules moved, which reads
 // exactly like finished work in a diff.
-go 1.27.4
+go 1.27.5
 
 require (
-	github.com/go-authn/krb5 v0.5.0
-	github.com/go-filesystems/fat32 v0.15.0
+	github.com/go-authn/krb5 v0.6.3
+	github.com/go-filesystems/fat32 v0.15.1
 	github.com/go-filesystems/interface v0.6.0
-	github.com/go-filesystems/nfs v0.16.0
+	github.com/go-filesystems/nfs v0.20.0
 	github.com/jcmturner/gokrb5/v8 v8.4.4
 )
 
@@ -28,8 +28,8 @@ require (
 	github.com/jcmturner/gofork v1.7.6 // indirect
 	github.com/jcmturner/goidentity/v6 v6.0.1 // indirect
 	github.com/jcmturner/rpc/v2 v2.0.3 // indirect
-	golang.org/x/crypto v0.58.0 // indirect
-	golang.org/x/net v0.62.0 // indirect
+	golang.org/x/crypto v0.60.0 // indirect
+	golang.org/x/net v0.64.0 // indirect
 )
 
 // The parent module is this repository; it is not resolvable from the proxy
